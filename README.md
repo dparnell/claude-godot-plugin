@@ -38,7 +38,7 @@ Type what you want in the dock and press **Ctrl+Enter**. For example:
 The first message starts Claude Code in the background, in the project folder. Claude's replies stream into the dock, with a line for each tool it uses.
 
 - **Permissions:** When Claude wants to do something that needs approval (such as running a command), the dock shows **Allow/Reject** buttons. The mode menu at the top changes how much Claude may do without asking, for example *Accept edits*, or *Plan*, where Claude plans without changing anything.
-- **Login:** If Claude Code isn't logged in, the dock shows a login panel. Click **Claude Subscription** to open a login window (on other systems the command is copied for you to run in a terminal), or run `claude /login` yourself. Then click **Retry**.
+- **Login:** If Claude Code isn't logged in, or its login has expired, the dock shows a login panel. Log in, then click **Retry**. See [Troubleshooting](#troubleshooting).
 - **Files:** Claude writes project files through the editor, so scripts are reloaded and re-checked right away. The dock refuses writes outside the project folder.
 - **Stop** cancels the current turn. **New chat** starts a fresh conversation.
 
@@ -94,6 +94,41 @@ Any editor errors or warnings produced while a tool runs are added to its result
 - **Input Map:** Actions added by Claude work in the game right away. The Input Map tab in Project Settings shows them after you restart the editor.
 - **Game log:** `read_game_log` reads `user://logs/godot.log`. This needs file logging, which is on by default on desktop.
 - **Security:** The MCP server listens only on 127.0.0.1 and rejects requests from web pages (non-local `Origin`). Any program running on your computer could still call it. If that matters to you, turn off **Allow Code Execution**, or turn off the server when you aren't using it.
+
+## Troubleshooting
+
+### "Failed to authenticate" or "OAuth session expired"
+
+The dock uses the login Claude Code saved on your computer. When that login expires, Claude replies with an error such as:
+
+> Failed to authenticate: OAuth session expired and could not be refreshed
+
+and the dock opens its login panel. To fix it:
+
+1. Log in again. Either click **Claude Subscription** in the login panel, or run this in a terminal:
+
+   ```powershell
+   claude
+   ```
+
+   Then type `/login` inside Claude Code, finish signing in in the browser, and exit.
+
+   On Windows the **Claude Subscription** button opens a login window. On macOS and Linux it copies the login command to the clipboard for you to paste into a terminal.
+2. Click **Retry** in the dock. Retry restarts Claude Code, so it picks up the new login, and sends your last message again.
+
+There's no need to restart Godot. If the error keeps coming back, check that `claude` works on its own in a terminal; the dock can only use a login that works there.
+
+### The dock can't start Claude Code
+
+The dock shows the agent's own error output under the message. Common causes:
+
+- **`npx` not found:** Godot doesn't see your Node.js install, which often happens when Node comes from a version manager. Set **Agent Command** in Editor Settings → Claude Assistant to use the full path to `npx`.
+- **Node.js too old:** The adapter needs Node.js 22 or later. Check with `node --version`.
+- **The first start is slow:** `npx` downloads the adapter the first time it runs. Wait for it to finish; later starts are quick.
+
+### Claude doesn't have the Godot tools
+
+The status line at the bottom of the dock should show `MCP: http://127.0.0.1:6550/mcp`. If it says the port is unavailable, another program is using port 6550. Change **Mcp Server Port** in Editor Settings → Claude Assistant, then click **New chat**.
 
 ## Files
 
