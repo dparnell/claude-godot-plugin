@@ -131,10 +131,28 @@ func add_banner(title: String, body_bbcode: String) -> void:
 	_add(box.get_meta("card"))
 
 
-func add_user(text: String) -> void:
+func add_user(text: String, images: Array = []) -> void:
 	end_stream()
 	var box := _card(_accent, "You", "", 0.14)
-	box.add_child(_rtl(_inline_markdown(text), true))
+	if not text.is_empty():
+		box.add_child(_rtl(_inline_markdown(text), true))
+	if not images.is_empty():
+		var strip := HFlowContainer.new()
+		strip.add_theme_constant_override("h_separation", int(6 * _scale))
+		strip.add_theme_constant_override("v_separation", int(6 * _scale))
+		for img: Image in images:
+			var rect := TextureRect.new()
+			rect.texture = ImageTexture.create_from_image(img)
+			rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+			rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+			if maxi(img.get_width(), img.get_height()) <= 128:
+				rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+			var h := minf(120.0, maxf(48.0, float(img.get_height()))) * _scale
+			rect.custom_minimum_size = Vector2(h * img.get_width() / maxf(img.get_height(), 1.0), h)
+			rect.custom_minimum_size.x = minf(rect.custom_minimum_size.x, 220 * _scale)
+			rect.tooltip_text = "%d×%d" % [img.get_width(), img.get_height()]
+			strip.add_child(rect)
+		box.add_child(strip)
 	_add(box.get_meta("card"))
 	_follow = true
 
@@ -331,10 +349,15 @@ static func texture_from_base64(data: String, mime: String = "") -> Texture2D:
 ## A texture from an image file on disk (absolute path), or null. Read directly
 ## rather than through the import system, so new files work before import.
 static func texture_from_file(path: String) -> Texture2D:
+	return _texture(image_from_file(path))
+
+
+## An Image from an image file on disk (absolute path), or null.
+static func image_from_file(path: String) -> Image:
 	var f := FileAccess.open(path, FileAccess.READ)
 	if f == null or f.get_length() > IMAGE_MAX_BYTES:
 		return null
-	return _texture(_image_from_buffer(f.get_buffer(f.get_length()), path.get_extension()))
+	return _image_from_buffer(f.get_buffer(f.get_length()), path.get_extension())
 
 
 static func _image_from_buffer(raw: PackedByteArray, hint: String) -> Image:

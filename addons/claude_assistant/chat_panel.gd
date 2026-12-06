@@ -25,6 +25,11 @@ const READ_ONLY_KINDS := ["read", "search", "fetch", "think"]
 const MAX_IMAGES_PER_TURN := 12
 ## How long after a turn ends to keep watching for image files it wrote.
 const IMAGE_WATCH_SEC := 8.0
+## Most images you can attach to one message.
+const MAX_ATTACHMENTS := 8
+## Attached images are scaled down to this longest side before sending
+## (larger images cost more and Claude scales them down anyway).
+const ATTACHMENT_MAX_SIZE := 1568
 
 const SHIMMER_SHADER := """
 shader_type canvas_item;
@@ -50,6 +55,10 @@ var _session_id := ""
 var _creating_session := false
 var _send_system_prompt := true
 var _queued_prompt := ""
+var _queued_images: Array[Image] = []
+var _has_queued := false  # a message is waiting for the session to open
+var _last_images: Array[Image] = []
+var _attachments: Array[Image] = []  # images attached to the message being written
 var _last_prompt := ""
 var _auth_failed := ""  # the login error seen during the current turn, if any
 var _auth_re := RegEx.create_from_string(AUTH_FAILURE_PATTERN)
@@ -80,6 +89,7 @@ var _auth_panel: PanelContainer
 var _auth_label: RichTextLabel
 var _auth_buttons: HFlowContainer
 var _input: TextEdit
+var _attach_strip: HFlowContainer
 var _send_btn: Button
 var _stop_btn: Button
 var _mcp_label: Label
@@ -108,6 +118,7 @@ func _ready() -> void:
 	var efs := EditorInterface.get_resource_filesystem()
 	if efs:
 		efs.resources_reimported.connect(_on_resources_reimported)
+	get_window().files_dropped.connect(_on_os_files_dropped)
 
 
 ## Called every frame by the plugin.
@@ -206,11 +217,19 @@ func _build_ui() -> void:
 	av.add_child(_auth_buttons)
 	add_child(_auth_panel)
 
+	_attach_strip = HFlowContainer.new()
+	_attach_strip.visible = false
+	_attach_strip.add_theme_constant_override("h_separation", int(6 * _scale))
+	_attach_strip.add_theme_constant_override("v_separation", int(6 * _scale))
+	add_child(_attach_strip)
+
 	_input = TextEdit.new()
-	_input.placeholder_text = "Ask Claude to build something…  (Ctrl+Enter to send)"
+	_input.placeholder_text = "Ask Claude to build something…  (Ctrl+Enter to send, Ctrl+V to paste an image)"
 	_input.custom_minimum_size = Vector2(0, 80 * _scale)
 	_input.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
 	_input.gui_input.connect(_on_input_gui)
+	# TextEdit keeps its own text drops; this adds image files from the FileSystem dock.
+	_input.set_drag_forwarding(Callable(), _can_drop_data, _drop_data)
 	add_child(_input)
 
 	var row := HBoxContainer.new()
@@ -319,6 +338,108 @@ func _on_input_gui(event: InputEvent) -> void:
 			and (event.ctrl_pressed or event.meta_pressed):
 		_input.accept_event()
 		_on_send()
+	elif event is InputEventKey and event.pressed and event.keycode == KEY_V \
+			and (event.ctrl_pressed or event.meta_pressed) and not event.shift_pressed \
+			and DisplayServer.clipboard_has_image():
+		_add_attachment(DisplayServer.clipboard_get_image())
+		# Copying an image in some apps also puts text (a name or URL) on the
+		# clipboard; paste just the image.
+		_input.accept_event()
+
+
+# --------------------------------------------------------------------------
+# Attached images
+# --------------------------------------------------------------------------
+
+func _add_attachment(img: Image) -> void:
+	if img == null or img.is_empty():
+		return
+	if _attachments.size() >= MAX_ATTACHMENTS:
+		_note("You can attach up to %d images to one message." % MAX_ATTACHMENTS, "warning")
+		return
+	img = img.duplicate()
+	if img.is_compressed():
+		img.decompress()
+	var longest := maxi(img.get_width(), img.get_height())
+	if longest > ATTACHMENT_MAX_SIZE:
+		var k := float(ATTACHMENT_MAX_SIZE) / longest
+		img.resize(maxi(1, int(img.get_width() * k)), maxi(1, int(img.get_height() * k)), Image.INTERPOLATE_LANCZOS)
+	_attachments.append(img)
+	_refresh_attachments()
+	_input.grab_focus()
+
+
+func _refresh_attachments() -> void:
+	for c in _attach_strip.get_children():
+		c.queue_free()
+	_attach_strip.visible = not _attachments.is_empty()
+	var side := 56 * _scale
+	for i in _attachments.size():
+		var img := _attachments[i]
+		var cell := PanelContainer.new()
+		var sb := StyleBoxFlat.new()
+		sb.bg_color = _t.get_color("dark_color_2", "Editor")
+		sb.set_corner_radius_all(int(4 * _scale))
+		sb.set_content_margin_all(2 * _scale)
+		sb.set_border_width_all(maxi(1, int(_scale)))
+		sb.border_color = ChatView.CLAUDE_COLOR.darkened(0.2)
+		cell.add_theme_stylebox_override("panel", sb)
+		var holder := Control.new()
+		holder.custom_minimum_size = Vector2(side, side)
+		cell.add_child(holder)
+		var rect := TextureRect.new()
+		rect.texture = ImageTexture.create_from_image(img)
+		rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+		rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+		if maxi(img.get_width(), img.get_height()) <= 128:
+			rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST
+		rect.tooltip_text = "%d×%d" % [img.get_width(), img.get_height()]
+		holder.add_child(rect)
+		rect.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+		var remove := Button.new()
+		remove.icon = _icon("Close")
+		remove.tooltip_text = "Remove this image"
+		remove.focus_mode = Control.FOCUS_NONE
+		remove.add_theme_constant_override("icon_max_width", int(10 * _scale))
+		remove.pressed.connect(func() -> void:
+			_attachments.remove_at(i)
+			_refresh_attachments())
+		holder.add_child(remove)
+		remove.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
+		cell.modulate.a = 0.0
+		cell.create_tween().tween_property(cell, "modulate:a", 1.0, 0.18)
+		_attach_strip.add_child(cell)
+
+
+## Image files dragged from the FileSystem dock onto the dock are attached.
+func _can_drop_data(_at: Vector2, data: Variant) -> bool:
+	return not _dropped_image_paths(data).is_empty()
+
+
+func _drop_data(_at: Vector2, data: Variant) -> void:
+	for path in _dropped_image_paths(data):
+		var full := ProjectSettings.globalize_path(path)
+		_add_attachment(ChatView.image_from_file(full))
+		# You supplied this image, so don't echo it back as one Claude produced.
+		_shown_images[full] = FileAccess.get_modified_time(full)
+
+
+func _dropped_image_paths(data: Variant) -> PackedStringArray:
+	var out := PackedStringArray()
+	if data is Dictionary and data.get("type") == "files" and data.get("files") is PackedStringArray:
+		for path: String in data.files:
+			if path.get_extension().to_lower() in ChatView.IMAGE_EXTS:
+				out.append(path)
+	return out
+
+
+## Image files dropped from the operating system (Explorer, Finder) onto the dock.
+func _on_os_files_dropped(files: PackedStringArray) -> void:
+	if not is_visible_in_tree() or not get_global_rect().has_point(get_global_mouse_position()):
+		return
+	for path in files:
+		if path.get_extension().to_lower() in ChatView.IMAGE_EXTS:
+			_add_attachment(ChatView.image_from_file(path))
 
 
 func _note(bbcode: String, kind: String = "info") -> void:
@@ -331,25 +452,31 @@ func _note(bbcode: String, kind: String = "info") -> void:
 
 func _on_send() -> void:
 	var text := _input.text.strip_edges()
-	if text.is_empty() or _busy:
+	if (text.is_empty() and _attachments.is_empty()) or _busy:
 		return
 	_input.text = ""
-	_view.add_user(text)
+	var images := _attachments.duplicate()
+	_attachments.clear()
+	_refresh_attachments()
+	_view.add_user(text, images)
 	_last_prompt = text
+	_last_images = images
 	_set_busy(true)
 	_view.set_thinking(true, "Starting…" if _session_id.is_empty() else "Thinking…")
 	if _session_id.is_empty():
 		_queued_prompt = text
+		_queued_images = images
+		_has_queued = true
 		_ensure_session()
 	else:
-		_prompt(text)
+		_prompt(text, images)
 
 
 func _new_chat() -> void:
 	if _busy:
 		_on_stop()
 	_session_id = ""
-	_queued_prompt = ""
+	_clear_queue()
 	_tool_calls.clear()
 	_shown_images.clear()
 	_set_busy(false)
@@ -368,7 +495,7 @@ func _on_stop() -> void:
 		_acp.notify("session/cancel", {"sessionId": _session_id})
 		_set_status("Stopping…")
 	else:
-		_queued_prompt = ""
+		_clear_queue()
 		_set_busy(false)
 		_set_status("Ready")
 
@@ -458,22 +585,43 @@ func _on_session_created(result: Variant, error: Variant) -> void:
 	_session_id = str(result.get("sessionId", ""))
 	_update_modes(result.get("modes"))
 	_set_status("Ready")
-	if not _queued_prompt.is_empty():
+	if _has_queued:
 		var text := _queued_prompt
-		_queued_prompt = ""
-		_prompt(text)
+		var images := _queued_images
+		_clear_queue()
+		_prompt(text, images)
 	else:
 		_set_busy(false)
 
 
-func _prompt(text: String) -> void:
+func _clear_queue() -> void:
+	_queued_prompt = ""
+	_queued_images = []
+	_has_queued = false
+
+
+func _prompt(text: String, images: Array[Image] = []) -> void:
 	_auth_failed = ""
 	_turn_images = 0
 	_hidden_images = 0
 	_set_busy(true)
 	_set_status("Claude is working…")
 	_view.set_thinking(true, "Thinking…")
-	_acp.request("session/prompt", {"sessionId": _session_id, "prompt": [{"type": "text", "text": text}]}, _on_prompt_done)
+	var blocks: Array = []
+	if not text.is_empty():
+		blocks.append({"type": "text", "text": text})
+	if not images.is_empty():
+		var prompt_caps = _agent_caps.get("promptCapabilities")
+		if prompt_caps is Dictionary and prompt_caps.get("image", false):
+			for img in images:
+				blocks.append({"type": "image", "mimeType": "image/png", "data": Marshalls.raw_to_base64(img.save_png_to_buffer())})
+		else:
+			_note("This agent doesn't accept images, so only the text was sent.", "warning")
+	if blocks.is_empty():
+		_set_busy(false)
+		_set_status("Ready")
+		return
+	_acp.request("session/prompt", {"sessionId": _session_id, "prompt": blocks}, _on_prompt_done)
 
 
 func _on_prompt_done(result: Variant, error: Variant) -> void:
@@ -510,7 +658,7 @@ func _fail(bbcode: String) -> void:
 		text += "\n[font_size=%d][color=#888888]Agent output:\n%s[/color][/font_size]" % [
 			int(_t.get_font_size("main_size", "EditorFonts") * 0.85), _esc("\n".join(_stderr_tail.slice(-12)))]
 	_note(text, "error")
-	_queued_prompt = ""
+	_clear_queue()
 	_set_busy(false)
 	_set_status("Error")
 
@@ -950,8 +1098,10 @@ func _on_auth_retry() -> void:
 	_session_id = ""
 	_auth_failed = ""
 	_mode_btn.visible = false
-	if _queued_prompt.is_empty():
+	if not _has_queued:
 		_queued_prompt = _last_prompt
+		_queued_images = _last_images
+		_has_queued = not (_last_prompt.is_empty() and _last_images.is_empty())
 	_note("Restarting Claude Code…")
 	_set_busy(true)
 	_view.set_thinking(true, "Starting…")
