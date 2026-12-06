@@ -2,17 +2,23 @@
 
 Build scenes, scripts and whole games in the Godot editor by asking Claude.
 
-The plugin gives Claude a set of editor tools: it can create scenes, add and configure nodes, write and check GDScript, connect signals, set up input actions, run the game, read its log and look at the viewport. You can use those tools in two ways:
+The plugin gives Claude a set of editor tools: it can create scenes, add and configure nodes, write and check GDScript, connect signals, set up input actions, run the game, read its log and look at the viewport.
 
-| | **Claude dock** (in the editor) | **Claude Code** (MCP) |
+It runs **Claude Code with your Claude login** (Pro or Max subscription). There is no API key and no per-token API billing; usage counts against your subscription's limits. You can use it in two ways:
+
+| | **Claude dock** (in the editor) | **Claude Code** (your own terminal) |
 |---|---|---|
 | Where you type | A "Claude" panel inside Godot | Claude Code in your terminal, IDE or desktop app |
-| What it needs | A Claude API key (billed per token) | Your Claude Code login |
-| Best for | Quick work without leaving the editor | Bigger jobs: Claude Code can also read and edit any file, run commands and use git |
+| How it connects | The dock runs Claude Code over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP) | Claude Code connects to the plugin's MCP server |
+| Tools | Claude Code's own tools plus the Godot editor tools | The same |
 
-Both work at the same time, and they use the same tools.
+Both can run at the same time.
 
-Requires **Godot 4.7** or later. It is tested on 4.7.2 and uses the 4.5+ `Logger` API and the 4.7 `EditorDock` API.
+## Requirements
+
+- **Godot 4.7** or later. The plugin is tested on 4.7.2 and uses the 4.5+ `Logger` API and the 4.7 `EditorDock` API.
+- **Claude Code**, logged in with your Claude account (run `claude` once and log in).
+- For the dock: **Node.js 22** or later, so `npx` can run the ACP adapter [`@agentclientprotocol/claude-agent-acp`](https://github.com/agentclientprotocol/claude-agent-acp). The first message downloads the adapter, which takes a little while; after that it starts quickly.
 
 ## Install
 
@@ -25,27 +31,26 @@ This folder is also a small Godot project with the plugin already enabled, so yo
 
 ## Option A: chat in the Claude dock
 
-1. Get an API key from the [Claude Console](https://platform.claude.com/), under API Keys.
-2. In Godot, open **Editor → Editor Settings → Claude Assistant** and paste it into **Api Key**. Alternatively, set the `ANTHROPIC_API_KEY` environment variable before starting Godot.
-3. Type what you want in the dock and press **Ctrl+Enter**. For example:
-   > Make a 2D platformer: a player that runs and jumps with placeholder graphics, a few platforms, and set it as the main scene.
+Type what you want in the dock and press **Ctrl+Enter**. For example:
 
-Each step appears in the dock as it happens. **Stop** halts the run, and **New chat** clears the conversation.
+> Make a 2D platformer: a player that runs and jumps with placeholder graphics, a few platforms, and set it as the main scene.
+
+The first message starts Claude Code in the background, in the project folder. Claude's replies stream into the dock, with a line for each tool it uses.
+
+- **Permissions:** When Claude wants to do something that needs approval (such as running a command), the dock shows **Allow/Reject** buttons. The mode menu at the top changes how much Claude may do without asking, for example *Accept edits*, or *Plan*, where Claude plans without changing anything.
+- **Login:** If Claude Code isn't logged in, the dock shows a login panel. Click **Claude Subscription** to open a login window (on other systems the command is copied for you to run in a terminal), or run `claude /login` yourself. Then click **Retry**.
+- **Files:** Claude writes project files through the editor, so scripts are reloaded and re-checked right away. The dock refuses writes outside the project folder.
+- **Stop** cancels the current turn. **New chat** starts a fresh conversation.
 
 Editor Settings → Claude Assistant:
 
 | Setting | Default | |
 |---|---|---|
-| Api Key | (empty) | Stored in your editor settings, not in the project |
-| Model | `claude-opus-5-5` | Any Claude model ID |
-| Effort | `high` | `low`, `medium`, `high`, `xhigh` or `max`: more effort means more careful work and more tokens |
-| Max Tool Steps | 60 | How many rounds of tool calls one message may use before Claude pauses |
-| Mcp Server Enabled / Port | on / 6550 | See Option B |
-| Allow Code Execution | on | Enables the `execute_editor_script` tool, for both the dock and Claude Code |
+| Agent Command | `npx -y @agentclientprotocol/claude-agent-acp` | The ACP agent to run. Use a full path if Godot can't find `npx` (for example when Node comes from a version manager), or point it at a standalone adapter build. |
+| Mcp Server Enabled / Port | on / 6550 | The editor tools server, used by the dock and by Claude Code |
+| Allow Code Execution | on | Enables the `execute_editor_script` tool |
 
-Requests use prompt caching, so repeated tool definitions and conversation history cost less. They also enable server-side fallback, so if the model declines a request, another model can finish it.
-
-## Option B: use Claude Code
+## Option B: use Claude Code in your own terminal
 
 With the plugin enabled, the editor runs an MCP server at `http://127.0.0.1:6550/mcp`. It only accepts connections from this computer. Connect Claude Code to it:
 
@@ -55,7 +60,7 @@ claude mcp add --transport http godot http://127.0.0.1:6550/mcp
 
 You can also copy the `.mcp.json` file from this folder into your project root. Claude Code then offers the server automatically when you run `claude` in that folder.
 
-Keep the Godot editor open with your project loaded. Then start `claude` in the project folder and ask for what you want. Claude Code combines its own file and shell tools with the editor tools. The dock shows a line each time Claude Code uses one.
+Keep the Godot editor open with your project loaded. Then start `claude` in the project folder and ask for what you want.
 
 ## The tools
 
@@ -96,11 +101,10 @@ Any editor errors or warnings produced while a tool runs are added to its result
 addons/claude_assistant/
   plugin.cfg, plugin.gd   EditorPlugin: settings, dock, MCP server lifecycle
   tools.gd                The editor toolset (shared by both front ends)
-  chat_panel.gd           The Claude dock: Messages API client and tool-use loop
+  chat_panel.gd           The Claude dock (ACP client UI: chat, permissions, modes, login)
+  acp_client.gd           Runs the ACP agent process and speaks JSON-RPC over its stdio
   mcp_server.gd           MCP server (Streamable HTTP, JSON responses) over TCPServer
   prompts.gd              Guidance given to Claude in both modes
   log_capture.gd          Logger that captures editor output and errors
   json_util.gd            JSON writer that keeps integers as integers
 ```
-
-For testing against a proxy or a mock server, the dock honours `ANTHROPIC_BASE_URL`.

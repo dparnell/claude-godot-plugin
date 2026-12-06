@@ -1,9 +1,10 @@
 @tool
 extends EditorPlugin
 ## Claude Assistant: build things in Godot with Claude.
-##  - A "Claude" dock that chats with Claude through the Claude API.
-##  - An MCP server on 127.0.0.1 so Claude Code can drive the editor.
-## Both use the same editor toolset (tools.gd).
+##  - A "Claude" dock that runs Claude Code over the Agent Client Protocol (ACP),
+##    using your Claude Code login.
+##  - An MCP server on 127.0.0.1 that gives Claude the editor tools, both in the
+##    dock's sessions and in Claude Code sessions you start yourself.
 
 const Tools := preload("tools.gd")
 const McpServer := preload("mcp_server.gd")
@@ -11,10 +12,7 @@ const ChatPanel := preload("chat_panel.gd")
 const LogCapture := preload("log_capture.gd")
 const Prompts := preload("prompts.gd")
 
-const S_API_KEY := "claude_assistant/api_key"
-const S_MODEL := "claude_assistant/model"
-const S_EFFORT := "claude_assistant/effort"
-const S_MAX_STEPS := "claude_assistant/max_tool_steps"
+const S_AGENT_COMMAND := "claude_assistant/agent_command"
 const S_MCP_ENABLED := "claude_assistant/mcp_server_enabled"
 const S_MCP_PORT := "claude_assistant/mcp_server_port"
 const S_ALLOW_CODE := "claude_assistant/allow_code_execution"
@@ -44,7 +42,6 @@ func _enter_tree() -> void:
 	_dock.default_slot = EditorDock.DOCK_SLOT_RIGHT_UL
 	_dock.add_child(_panel)
 	add_dock(_dock)
-	_mcp.tool_called.connect(_panel.note_mcp_call)
 
 	_apply_mcp_settings()
 	EditorInterface.get_editor_settings().settings_changed.connect(_apply_mcp_settings)
@@ -54,6 +51,8 @@ func _exit_tree() -> void:
 	var es := EditorInterface.get_editor_settings()
 	if es.settings_changed.is_connected(_apply_mcp_settings):
 		es.settings_changed.disconnect(_apply_mcp_settings)
+	if _panel:
+		_panel.shutdown()
 	if _mcp:
 		_mcp.stop()
 		_mcp = null
@@ -70,13 +69,19 @@ func _exit_tree() -> void:
 func _process(_delta: float) -> void:
 	if _mcp:
 		_mcp.poll()
+	if _panel:
+		_panel.poll()
 
 
 func _register_settings() -> void:
-	_add_setting(S_API_KEY, "", TYPE_STRING, PROPERTY_HINT_PASSWORD, "")
-	_add_setting(S_MODEL, "claude-opus-5-5", TYPE_STRING, PROPERTY_HINT_NONE, "")
-	_add_setting(S_EFFORT, "high", TYPE_STRING, PROPERTY_HINT_ENUM, "low,medium,high,xhigh,max")
-	_add_setting(S_MAX_STEPS, 60, TYPE_INT, PROPERTY_HINT_RANGE, "1,500")
+	# Remove settings from the old API-key mode if they were never changed.
+	var es := EditorInterface.get_editor_settings()
+	var obsolete := {"claude_assistant/api_key": "", "claude_assistant/model": "claude-opus-5-5",
+		"claude_assistant/effort": "high", "claude_assistant/max_tool_steps": 60}
+	for key in obsolete:
+		if es.has_setting(key) and es.get_setting(key) == obsolete[key]:
+			es.erase(key)
+	_add_setting(S_AGENT_COMMAND, ChatPanel.DEFAULT_AGENT_COMMAND, TYPE_STRING, PROPERTY_HINT_NONE, "")
 	_add_setting(S_MCP_ENABLED, true, TYPE_BOOL, PROPERTY_HINT_NONE, "")
 	_add_setting(S_MCP_PORT, 6550, TYPE_INT, PROPERTY_HINT_RANGE, "1024,65535")
 	_add_setting(S_ALLOW_CODE, true, TYPE_BOOL, PROPERTY_HINT_NONE, "")
@@ -100,13 +105,13 @@ func _apply_mcp_settings() -> void:
 	_mcp_state = state
 	if not enabled:
 		_mcp.stop()
-		_panel.set_mcp_status("MCP server off")
+		_panel.set_mcp_status("MCP server off", "")
 		return
 	var err: Error = _mcp.start(port)
 	if err == OK:
 		var url := "http://127.0.0.1:%d/mcp" % port
-		_panel.set_mcp_status("MCP: " + url)
+		_panel.set_mcp_status("MCP: " + url, url)
 		print_rich("[color=#d08770]Claude Assistant:[/color] MCP server listening on %s — connect Claude Code with:\n  claude mcp add --transport http godot %s" % [url, url])
 	else:
-		_panel.set_mcp_status("MCP: port %d unavailable" % port)
+		_panel.set_mcp_status("MCP: port %d unavailable" % port, "")
 		push_warning("Claude Assistant: could not listen on 127.0.0.1:%d (%s). Change the port in Editor Settings → Claude Assistant." % [port, error_string(err)])

@@ -3,9 +3,9 @@ extends RefCounted
 ## JSON helpers.
 ##
 ## Godot parses every JSON number as a float, and JSON.stringify() then writes
-## 3 back out as "3.0". Content returned by the Claude API (tool inputs,
-## thinking signatures, ...) is sent back on every turn, so stringify() here
-## writes whole floats as integers to keep that history exactly as received.
+## 3 back out as "3.0". JSON-RPC ids and other values received from a peer
+## must be echoed back unchanged, so stringify() here writes whole floats as
+## integers.
 
 
 static func stringify(value: Variant) -> String:

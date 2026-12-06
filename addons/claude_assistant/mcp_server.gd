@@ -11,8 +11,6 @@ const PROTOCOL_VERSIONS := ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-0
 const MAX_REQUEST_BYTES := 8 * 1024 * 1024
 const REQUEST_TIMEOUT_MS := 15000
 
-signal tool_called(tool_name: String, is_error: bool)
-
 var tools  # tools.gd
 var instructions := ""
 var port := 0
@@ -201,7 +199,6 @@ func _rpc(msg: Variant) -> Variant:
 				else:
 					content.append({"type": "text", "text": block.text})
 			result = {"content": content, "isError": res.is_error}
-			tool_called.emit(tool_name, res.is_error)
 		_:
 			if not has_id:
 				return null  # notifications/initialized, notifications/cancelled, ...
