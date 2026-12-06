@@ -27,6 +27,10 @@ const MAX_IMAGES_PER_TURN := 12
 const IMAGE_WATCH_SEC := 8.0
 ## Most images you can attach to one message.
 const MAX_ATTACHMENTS := 8
+## Where the permission mode you last chose is kept (per project, in the editor's
+## project metadata).
+const MODE_META_SECTION := "claude_assistant"
+const MODE_META_KEY := "permission_mode"
 ## Attached images are scaled down to this longest side before sending
 ## (larger images cost more and Claude scales them down anyway).
 const ATTACHMENT_MAX_SIZE := 1568
@@ -585,6 +589,10 @@ func _on_session_created(result: Variant, error: Variant) -> void:
 	_session_id = str(result.get("sessionId", ""))
 	_update_modes(result.get("modes"))
 	_set_status("Ready")
+	_restore_mode(_after_session_ready)
+
+
+func _after_session_ready() -> void:
 	if _has_queued:
 		var text := _queued_prompt
 		var images := _queued_images
@@ -912,7 +920,30 @@ func _on_mode_selected(index: int) -> void:
 	if _session_id.is_empty() or index >= _modes.size():
 		return
 	var mode_id := str(_modes[index].get("id"))
+	EditorInterface.get_editor_settings().set_project_metadata(MODE_META_SECTION, MODE_META_KEY, mode_id)
 	_acp.request("session/set_mode", {"sessionId": _session_id, "modeId": mode_id}, _on_mode_set)
+
+
+## Switch a new session to the mode you last chose in this project, then call
+## done (also when there is nothing to restore).
+func _restore_mode(done: Callable) -> void:
+	var saved := str(EditorInterface.get_editor_settings().get_project_metadata(MODE_META_SECTION, MODE_META_KEY, ""))
+	var index := -1
+	for i in _modes.size():
+		if str(_modes[i].get("id")) == saved:
+			index = i
+	if saved.is_empty() or index < 0 or _mode_btn.selected == index:
+		done.call()
+		return
+	var previous := _mode_btn.selected
+	_mode_btn.select(index)
+	_acp.request("session/set_mode", {"sessionId": _session_id, "modeId": saved}, func(_result: Variant, error: Variant) -> void:
+		if error != null:
+			_mode_btn.select(previous)
+			_note("Could not switch to your last permission mode: %s" % _err_text(error), "warning")
+		else:
+			_note("Permission mode: %s (your last choice)" % _esc(str(_modes[index].get("name", saved))))
+		done.call())
 
 
 func _on_mode_set(_result: Variant, error: Variant) -> void:
