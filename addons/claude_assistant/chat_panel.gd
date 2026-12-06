@@ -19,6 +19,12 @@ const INVALID_PARAMS := -32602
 const AUTH_FAILURE_PATTERN := "(?i)(failed to authenticate|oauth (session|token)[^\\n]*(expired|invalid|revoked)|please run /login|not logged in|authentication_error|invalid api key|401 unauthorized)"
 ## Tool kinds that may change files behind the editor's back (shell commands, edits).
 const FILE_CHANGING_KINDS := ["execute", "edit", "delete", "move"]
+## Tool kinds that only look at files: an image they touch is not new.
+const READ_ONLY_KINDS := ["read", "search", "fetch", "think"]
+## Most images shown per turn, so a batch of generated sprites can't flood the chat.
+const MAX_IMAGES_PER_TURN := 12
+## How long after a turn ends to keep watching for image files it wrote.
+const IMAGE_WATCH_SEC := 8.0
 
 const SHIMMER_SHADER := """
 shader_type canvas_item;
@@ -53,6 +59,10 @@ var _permission_id: Variant = null
 var _tool_calls := {}  # toolCallId -> {title, kind, status}
 var _stderr_tail: PackedStringArray = []
 var _rescan_at := -1.0  # time to rescan the project files, or -1
+var _shown_images := {}  # image data hash or file path -> modified time, so each shows once
+var _turn_images := 0  # images shown this turn
+var _hidden_images := 0  # images over the per-turn limit
+var _image_watch_until := 0.0
 
 var _view: ChatView
 var _status: Label
@@ -95,6 +105,9 @@ func _ready() -> void:
 	_acp.stderr_line.connect(_on_stderr)
 	_build_ui()
 	_welcome()
+	var efs := EditorInterface.get_resource_filesystem()
+	if efs:
+		efs.resources_reimported.connect(_on_resources_reimported)
 
 
 ## Called every frame by the plugin.
@@ -338,6 +351,7 @@ func _new_chat() -> void:
 	_session_id = ""
 	_queued_prompt = ""
 	_tool_calls.clear()
+	_shown_images.clear()
 	_set_busy(false)
 	_hide_permission()
 	_auth_panel.visible = false
@@ -454,6 +468,8 @@ func _on_session_created(result: Variant, error: Variant) -> void:
 
 func _prompt(text: String) -> void:
 	_auth_failed = ""
+	_turn_images = 0
+	_hidden_images = 0
 	_set_busy(true)
 	_set_status("Claude is working…")
 	_view.set_thinking(true, "Thinking…")
@@ -465,6 +481,7 @@ func _on_prompt_done(result: Variant, error: Variant) -> void:
 	_hide_permission()
 	_set_busy(false)
 	_schedule_rescan()
+	_image_watch_until = Time.get_ticks_msec() / 1000.0 + IMAGE_WATCH_SEC
 	if error != null:
 		var msg := str(error.get("message", "")) if error is Dictionary else str(error)
 		if _auth_re.search(msg):
@@ -555,6 +572,8 @@ func _on_notification(method: String, params: Dictionary) -> void:
 				_view.stream_append(str(c.get("text", "")), u.get("messageId"))
 				_check_auth(_view.streamed_text())
 				_set_status("Claude is writing…")
+			elif c.get("type") == "image":
+				_show_content_images(c, "Image from Claude")
 		"agent_thought_chunk":
 			_set_status("Claude is thinking…")
 			if not _has_running_tool():
@@ -586,6 +605,11 @@ func _update_tool(u: Dictionary) -> void:
 		tc.kind = str(u.kind)
 	if u.get("status") != null:
 		tc.status = str(u.status)
+	if not tc.has("paths"):
+		tc.paths = PackedStringArray()
+	for path in _tool_paths(u):
+		if not path in tc.paths:
+			tc.paths.append(path)
 	_tool_calls[id] = tc
 	var detail := ""
 	if tc.status == "failed":
@@ -598,9 +622,106 @@ func _update_tool(u: Dictionary) -> void:
 		"completed", "failed":
 			if tc.kind in FILE_CHANGING_KINDS:
 				_schedule_rescan()
+			_show_content_images(u.get("content"), _view._pretty_tool_title(tc.title).text)
+			_show_content_images(u.get("rawOutput"), _view._pretty_tool_title(tc.title).text)
+			if tc.status == "completed" and not tc.kind in READ_ONLY_KINDS:
+				for path in tc.paths:
+					_show_image_file(path)
 			if _busy and not _has_running_tool():
 				_view.set_thinking(true, "Thinking…")
 				_set_status("Claude is working…")
+
+
+# --------------------------------------------------------------------------
+# Images the agent produces
+# --------------------------------------------------------------------------
+
+## Show image blocks ({type: "image", data, mimeType}) found anywhere in content.
+func _show_content_images(content: Variant, caption: String) -> void:
+	var found: Array[Dictionary] = []
+	_find_images(content, found, 0)
+	for block in found:
+		var data := str(block.data)
+		var key := "data:%d:%d" % [data.length(), data.hash()]
+		if _shown_images.has(key):
+			continue
+		_shown_images[key] = true
+		var tex := ChatView.texture_from_base64(data, str(block.get("mimeType", block.get("mime", ""))))
+		if tex:
+			_add_image(tex, caption)
+
+
+func _find_images(v: Variant, out: Array[Dictionary], depth: int) -> void:
+	if depth > 6:
+		return
+	if v is Dictionary:
+		if v.get("type") == "image" and v.get("data") is String:
+			out.append(v)
+			return
+		for k in v:
+			_find_images(v[k], out, depth + 1)
+	elif v is Array:
+		for item in v:
+			_find_images(item, out, depth + 1)
+
+
+## File paths a tool call names: its locations, and path arguments.
+func _tool_paths(u: Dictionary) -> PackedStringArray:
+	var paths := PackedStringArray()
+	if u.get("locations") is Array:
+		for loc in u.locations:
+			if loc is Dictionary and loc.get("path") is String:
+				paths.append(loc.path)
+	var raw = u.get("rawInput")
+	if raw is Dictionary:
+		for k in ["file_path", "path", "filePath", "output", "output_path"]:
+			if raw.get(k) is String:
+				paths.append(raw[k])
+	return paths
+
+
+## Show an image file if it is new or has changed since it was last shown.
+func _show_image_file(path: String) -> void:
+	if not path.get_extension().to_lower() in ChatView.IMAGE_EXTS:
+		return
+	var full := path.replace("\\", "/")
+	if full.begins_with("res://") or full.begins_with("user://"):
+		full = ProjectSettings.globalize_path(full)
+	elif full.is_relative_path():
+		full = ProjectSettings.globalize_path("res://" + full)
+	if not FileAccess.file_exists(full):
+		return
+	var mtime := FileAccess.get_modified_time(full)
+	if _shown_images.get(full) == mtime:
+		return
+	_shown_images[full] = mtime
+	var tex := ChatView.texture_from_file(full)
+	if tex == null:
+		return
+	var local := ProjectSettings.localize_path(full)
+	var in_project := local.begins_with("res://")
+	_add_image(tex, local if in_project else full, local if in_project else "")
+
+
+func _add_image(tex: Texture2D, caption: String, path: String = "") -> void:
+	_turn_images += 1
+	if _turn_images > MAX_IMAGES_PER_TURN:
+		_hidden_images += 1
+		if _hidden_images == 1:
+			_view.add_note("More images were produced; only the first %d are shown." % MAX_IMAGES_PER_TURN)
+		return
+	_view.add_image(tex, "%s  ·  %d×%d" % [caption, tex.get_width(), tex.get_height()], path)
+	if _busy and not _has_running_tool():
+		_view.set_thinking(true, "Thinking…")
+
+
+## Images that appear in the project during a turn (written by a shell command
+## or a script, for example) are imported by the editor; show those too.
+func _on_resources_reimported(paths: PackedStringArray) -> void:
+	if not _busy and Time.get_ticks_msec() / 1000.0 > _image_watch_until:
+		return
+	for path in paths:
+		_show_image_file(path)
 
 
 func _tool_text(content: Variant) -> String:

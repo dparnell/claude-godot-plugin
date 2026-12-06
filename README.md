@@ -38,6 +38,7 @@ Type what you want in the dock and press **Ctrl+Enter**. For example:
 The first message starts Claude Code in the background, in the project folder. Claude's replies stream into the dock, with a line for each tool it uses.
 
 - **What you see:** A spinner and a moving bar at the top show when Claude is working. Each tool call gets a row with its status (running, done or failed). Claude's task plan appears as a checklist. Code blocks are syntax-highlighted, GDScript in your editor theme's colors, and have a **Copy** button.
+- **Images:** When Claude produces an image, the dock shows it in the conversation. This includes viewport screenshots, image files Claude writes, and images that appear in the project while it works, for example from a script it runs. Click an image from the project to select it in the FileSystem dock. At most 12 images are shown per message.
 
 - **Permissions:** When Claude wants to do something that needs approval (such as running a command), the dock shows **Allow/Reject** buttons. The mode menu at the bottom changes how much Claude may do without asking, for example *Accept edits*, or *Plan*, where Claude plans without changing anything.
 - **Login:** If Claude Code isn't logged in, or its login has expired, the dock shows a login panel. Log in, then click **Retry**. See [Troubleshooting](#troubleshooting).

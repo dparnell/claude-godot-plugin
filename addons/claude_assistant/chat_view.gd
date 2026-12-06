@@ -10,6 +10,11 @@ const CLAUDE_COLOR := Color("d97757")
 const STREAM_REFRESH_SEC := 0.06
 const SPIN_FRAME_SEC := 0.09
 const GDSCRIPT_LANGS := ["gdscript", "gd", "godot", "gdshader"]
+const IMAGE_EXTS := ["png", "jpg", "jpeg", "webp", "svg", "bmp", "tga"]
+const IMAGE_MAX_HEIGHT := 260.0  # display height cap, before editor scale
+const IMAGE_MIN_HEIGHT := 72.0  # small images are enlarged toward this
+const IMAGE_MAX_SIZE := 1024  # larger images are scaled down to this
+const IMAGE_MAX_BYTES := 32 * 1024 * 1024
 const KIND_ICONS := {
 	"read": "Load", "edit": "Edit", "delete": "Remove", "move": "MoveRight", "search": "Search",
 	"execute": "Terminal", "think": "Help", "fetch": "ExternalLink", "switch_mode": "Reload", "other": "Tools",
@@ -267,6 +272,101 @@ func show_plan(entries: Array) -> void:
 		_plan_box.add_child(row)
 	var header: Label = _plan_box.get_meta("title_label")
 	header.text = "Plan  %d/%d" % [done, entries.size()]
+
+
+## Show an image in the conversation, with a caption. path: the project file it
+## came from, if any; clicking the image then selects it in the FileSystem dock.
+func add_image(tex: Texture2D, caption: String, path: String = "") -> void:
+	end_stream()
+	var panel := PanelContainer.new()
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = _code_bg
+	sb.set_corner_radius_all(int(4 * _scale))
+	sb.set_content_margin_all(6 * _scale)
+	panel.add_theme_stylebox_override("panel", sb)
+	var v := VBoxContainer.new()
+	v.add_theme_constant_override("separation", int(4 * _scale))
+	panel.add_child(v)
+	var rect := TextureRect.new()
+	rect.texture = tex
+	rect.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	rect.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT
+	rect.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	if maxi(tex.get_width(), tex.get_height()) <= 256:
+		rect.texture_filter = CanvasItem.TEXTURE_FILTER_NEAREST  # keep small sprites crisp
+	rect.tooltip_text = "%d×%d" % [tex.get_width(), tex.get_height()]
+	if not path.is_empty():
+		rect.tooltip_text += "\nClick to show %s in the FileSystem dock" % path
+		rect.mouse_default_cursor_shape = Control.CURSOR_POINTING_HAND
+		rect.gui_input.connect(func(e: InputEvent) -> void:
+			if e is InputEventMouseButton and e.pressed and e.button_index == MOUSE_BUTTON_LEFT:
+				EditorInterface.select_file(path))
+	v.add_child(rect)
+	# Fit the width of the dock, and never be taller than IMAGE_MAX_HEIGHT.
+	var fit := func() -> void:
+		var w := maxf(v.size.x, 1.0)
+		# Small images (sprites, tiles) are enlarged up to 4x so they can be seen.
+		var native := tex.get_height() * _scale
+		var h := minf(IMAGE_MAX_HEIGHT * _scale, maxf(native, minf(IMAGE_MIN_HEIGHT * _scale, native * 4.0)))
+		h = minf(h, w * tex.get_height() / maxf(tex.get_width(), 1.0))
+		if absf(rect.custom_minimum_size.y - h) > 0.5:
+			rect.custom_minimum_size.y = h
+	v.resized.connect(fit)
+	fit.call()
+	var label := Label.new()
+	label.text = caption
+	label.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
+	label.clip_text = true
+	label.modulate.a = 0.6
+	label.add_theme_font_size_override("font_size", int(_t.get_font_size("main_size", "EditorFonts") * 0.85))
+	v.add_child(label)
+	_add(_margin(panel, 10, 0))
+
+
+## A texture from base64 image data (PNG, JPEG, WebP, BMP or SVG), or null.
+static func texture_from_base64(data: String, mime: String = "") -> Texture2D:
+	return _texture(_image_from_buffer(Marshalls.base64_to_raw(data), mime))
+
+
+## A texture from an image file on disk (absolute path), or null. Read directly
+## rather than through the import system, so new files work before import.
+static func texture_from_file(path: String) -> Texture2D:
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null or f.get_length() > IMAGE_MAX_BYTES:
+		return null
+	return _texture(_image_from_buffer(f.get_buffer(f.get_length()), path.get_extension()))
+
+
+static func _image_from_buffer(raw: PackedByteArray, hint: String) -> Image:
+	if raw.size() < 4:
+		return null
+	var img := Image.new()
+	var err := ERR_FILE_UNRECOGNIZED
+	hint = hint.to_lower()
+	# Go by the file's signature where there is one, so a wrong hint can't fail.
+	if raw[0] == 0x89 and raw[1] == 0x50 and raw[2] == 0x4E:
+		err = img.load_png_from_buffer(raw)
+	elif raw[0] == 0xFF and raw[1] == 0xD8:
+		err = img.load_jpg_from_buffer(raw)
+	elif raw.size() > 12 and raw.slice(0, 4).get_string_from_ascii() == "RIFF" and raw.slice(8, 12).get_string_from_ascii() == "WEBP":
+		err = img.load_webp_from_buffer(raw)
+	elif raw[0] == 0x42 and raw[1] == 0x4D:
+		err = img.load_bmp_from_buffer(raw)
+	elif "svg" in hint or (hint.is_empty() and "<svg" in raw.slice(0, 1024).get_string_from_ascii()):
+		err = img.load_svg_from_buffer(raw)
+	elif "tga" in hint:
+		err = img.load_tga_from_buffer(raw)
+	return img if err == OK and not img.is_empty() else null
+
+
+static func _texture(img: Image) -> Texture2D:
+	if img == null:
+		return null
+	var longest := maxi(img.get_width(), img.get_height())
+	if longest > IMAGE_MAX_SIZE:
+		var k := float(IMAGE_MAX_SIZE) / longest
+		img.resize(maxi(1, int(img.get_width() * k)), maxi(1, int(img.get_height() * k)), Image.INTERPOLATE_LANCZOS)
+	return ImageTexture.create_from_image(img)
 
 
 ## A one-line note. kind: info, warning, error.
