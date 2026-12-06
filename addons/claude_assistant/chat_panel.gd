@@ -12,6 +12,8 @@ const S_AGENT_COMMAND := "claude_assistant/agent_command"
 const DEFAULT_AGENT_COMMAND := "npx -y @agentclientprotocol/claude-agent-acp"
 const PROTOCOL_VERSION := 1
 const AUTH_REQUIRED := -32000
+## Text Claude Code produces when its saved login is missing or no longer works.
+const AUTH_FAILURE_PATTERN := "(?i)(failed to authenticate|oauth (session|token)[^\\n]*(expired|invalid|revoked)|please run /login|not logged in|authentication_error|invalid api key|401 unauthorized)"
 
 var tools  # tools.gd
 var plugin: EditorPlugin
@@ -25,6 +27,9 @@ var _auth_methods: Array = []
 var _session_id := ""
 var _creating_session := false
 var _queued_prompt := ""
+var _last_prompt := ""
+var _auth_failed := ""  # the login error seen during the current turn, if any
+var _auth_re := RegEx.create_from_string(AUTH_FAILURE_PATTERN)
 var _busy := false
 var _modes: Array = []
 var _permission_id: Variant = null
@@ -248,6 +253,7 @@ func _on_send() -> void:
 		return
 	_input.text = ""
 	_say("[color=#7fb2ff][b]You[/b][/color]\n%s\n\n" % _esc(text))
+	_last_prompt = text
 	_set_busy(true)
 	if _session_id.is_empty():
 		_queued_prompt = text
@@ -365,6 +371,7 @@ func _on_session_created(result: Variant, error: Variant) -> void:
 
 
 func _prompt(text: String) -> void:
+	_auth_failed = ""
 	_set_busy(true)
 	_set_status("Claude is working…")
 	_acp.request("session/prompt", {"sessionId": _session_id, "prompt": [{"type": "text", "text": text}]}, _on_prompt_done)
@@ -375,7 +382,14 @@ func _on_prompt_done(result: Variant, error: Variant) -> void:
 	_hide_permission()
 	_set_busy(false)
 	if error != null:
+		var msg := str(error.get("message", "")) if error is Dictionary else str(error)
+		if _auth_re.search(msg):
+			_show_auth(msg)
+			return
 		_fail("Claude stopped with an error: %s" % _err_text(error))
+		return
+	if not _auth_failed.is_empty():
+		_show_auth(_auth_failed)
 		return
 	var reason := str(result.get("stopReason", "end_turn")) if result is Dictionary else "end_turn"
 	match reason:
@@ -428,6 +442,8 @@ func _on_agent_exited(reason: String) -> void:
 
 
 func _on_stderr(line: String) -> void:
+	if _busy:
+		_check_auth(line)
 	_stderr_tail.append(line)
 	if _stderr_tail.size() > 50:
 		_stderr_tail = _stderr_tail.slice(-50)
@@ -450,6 +466,7 @@ func _on_notification(method: String, params: Dictionary) -> void:
 			var c: Dictionary = u.get("content", {})
 			if c.get("type") == "text":
 				_live_text += str(c.get("text", ""))
+				_check_auth(_live_text)
 				_live.clear()
 				_live.append_text("[color=#d08770][b]Claude[/b][/color]\n" + _markdown(_live_text))
 				_scroll_to_end()
@@ -501,6 +518,7 @@ func _update_tool(u: Dictionary) -> void:
 			var line := "[color=%s][font_size=12]%s %s[/font_size][/color]\n" % ["#88aa88" if ok else "#e06060", "✓" if ok else "✗", _esc(tc.title)]
 			if not ok:
 				var detail := _tool_text(u.get("content", []))
+				_check_auth(detail)
 				if not detail.is_empty():
 					line += "[color=#aa7777][font_size=11]  %s[/font_size][/color]\n" % _esc(detail.left(300))
 			_say(line)
@@ -665,11 +683,28 @@ func _fs_write(id: Variant, params: Dictionary) -> void:
 # Login
 # --------------------------------------------------------------------------
 
-func _show_auth() -> void:
+## Remember a login failure seen in the agent's output; the login panel opens when the turn ends.
+func _check_auth(text: String) -> void:
+	# Checked on every chunk, so the saved line grows as the message streams in.
+	if not text.is_empty():
+		var m := _auth_re.search(text)
+		if m:
+			var start := text.rfind("\n", m.get_start()) + 1
+			var end := text.find("\n", m.get_end())
+			_auth_failed = text.substr(start, (end if end >= 0 else text.length()) - start).strip_edges()
+
+
+func _show_auth(reason: String = "") -> void:
+	_flush_live()
 	_set_busy(false)
 	_set_status("Log in to continue")
 	_auth_label.clear()
-	_auth_label.append_text("[b]Claude Code needs you to log in.[/b]\nLog in with your Claude account, then press Retry. You can also run [code]claude /login[/code] in a terminal.")
+	var text := "[b]Claude Code needs you to log in again.[/b]\n"
+	if not reason.is_empty():
+		text += "[color=#e0a040]%s[/color]\n" % _esc(reason.left(300))
+	text += "Log in with your Claude account (or run [code]claude /login[/code] in a terminal), then press [b]Retry[/b]. Retry restarts Claude Code so it picks up the new login"
+	text += ", and sends your last message again." if not _last_prompt.is_empty() else "."
+	_auth_label.append_text(text)
 	for c in _auth_buttons.get_children():
 		c.queue_free()
 	for m in _auth_methods:
@@ -689,6 +724,17 @@ func _show_auth() -> void:
 
 func _on_auth_retry() -> void:
 	_auth_panel.visible = false
+	# A running agent may keep using the old credentials, so start a fresh one.
+	_acp.stop()
+	_initialized = false
+	_initializing = false
+	_creating_session = false
+	_session_id = ""
+	_auth_failed = ""
+	_mode_btn.visible = false
+	if _queued_prompt.is_empty():
+		_queued_prompt = _last_prompt
+	_say("[color=#aaaaaa]Restarting Claude Code…[/color]\n\n")
 	_set_busy(true)
 	_ensure_session()
 
