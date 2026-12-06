@@ -468,6 +468,10 @@ func get_transcript() -> Array:
 	return out
 
 
+func has_transcript() -> bool:
+	return not _log.is_empty() or (_stream_box != null and not _stream_text.strip_edges().is_empty())
+
+
 ## Show a saved transcript (from get_transcript) after what is already shown.
 func load_transcript(ops: Array) -> void:
 	_replaying = true

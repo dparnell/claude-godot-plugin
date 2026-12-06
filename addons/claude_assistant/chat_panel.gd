@@ -100,6 +100,8 @@ var _auth_label: RichTextLabel
 var _auth_buttons: HFlowContainer
 var _input: TextEdit
 var _attach_strip: HFlowContainer
+var _clear_btn: Button
+var _clear_confirm: ConfirmationDialog
 var _send_btn: Button
 var _stop_btn: Button
 var _mcp_label: Label
@@ -131,6 +133,8 @@ func _ready() -> void:
 	get_window().files_dropped.connect(_on_os_files_dropped)
 	_load_history()
 	_view.transcript_changed.connect(_save_soon)
+	_view.transcript_changed.connect(_update_clear_button)
+	_update_clear_button()
 
 
 ## Called every frame by the plugin.
@@ -193,6 +197,21 @@ func _build_ui() -> void:
 	_status.clip_text = true
 	_status.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	bar.add_child(_status)
+	_clear_btn = Button.new()
+	_clear_btn.icon = _icon("Remove")
+	_clear_btn.flat = true
+	_clear_btn.disabled = true
+	_clear_btn.tooltip_text = "Clear the conversation and its saved history"
+	_clear_btn.pressed.connect(_on_clear_pressed)
+	bar.add_child(_clear_btn)
+	_clear_confirm = ConfirmationDialog.new()
+	_clear_confirm.title = "Clear chat history"
+	_clear_confirm.dialog_text = "Clear this conversation?\n\nIt is removed from the dock and from the saved history, and your next message starts a new Claude Code session. This can't be undone."
+	_clear_confirm.ok_button_text = "Clear"
+	_clear_confirm.dialog_autowrap = true
+	_clear_confirm.min_size = Vector2i(int(360 * _scale), 0)
+	_clear_confirm.confirmed.connect(_clear_history)
+	add_child(_clear_confirm)
 	var new_btn := Button.new()
 	new_btn.icon = _icon("Add")
 	new_btn.flat = true
@@ -257,6 +276,9 @@ func _build_ui() -> void:
 	_mode_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_mode_btn.tooltip_text = "Permission mode: how much Claude may do without asking"
 	_mode_btn.item_selected.connect(_on_mode_selected)
+	# The MCP indicator takes the spare room when the mode menu is hidden.
+	_mode_btn.visibility_changed.connect(func() -> void:
+		_mcp_label.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN if _mode_btn.visible else Control.SIZE_EXPAND_FILL)
 	row.add_child(_mode_btn)
 	_mcp_label = Label.new()
 	_mcp_label.text = "MCP"
@@ -503,6 +525,22 @@ func _new_chat() -> void:
 	_set_status("Ready")
 
 
+func _on_clear_pressed() -> void:
+	_clear_confirm.popup_centered()
+
+
+## Forget the conversation: clear the dock, delete the saved history and don't
+## reopen the old Claude Code session.
+func _clear_history() -> void:
+	_new_chat()
+	_save_history()  # an empty transcript deletes the file
+
+
+func _update_clear_button() -> void:
+	if _clear_btn:
+		_clear_btn.disabled = not _view.has_transcript()
+
+
 func _on_stop() -> void:
 	if _permission_id != null:
 		_acp.respond(_permission_id, {"outcome": {"outcome": "cancelled"}})
@@ -706,7 +744,7 @@ func _load_history() -> void:
 	var text := "Your earlier conversation."
 	if not _resume_session_id.is_empty():
 		text += " Claude Code reopens it with your next message, so Claude remembers it."
-	text += " [b]New chat[/b] (+) starts afresh."
+	text += " [b]New chat[/b] (+) starts afresh, and the bin button clears it."
 	_view.add_note(text, "info", false)
 
 
@@ -1016,7 +1054,6 @@ func _update_modes(modes: Variant) -> void:
 		_mode_btn.add_item(str(m.get("name", m.get("id"))))
 		_mode_btn.set_item_tooltip(_mode_btn.item_count - 1, str(m.get("description", "")))
 	_mode_btn.visible = _modes.size() > 1
-	_mcp_label.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN if _mode_btn.visible else Control.SIZE_EXPAND_FILL
 	_select_mode(str(modes.get("currentModeId", "")))
 
 
