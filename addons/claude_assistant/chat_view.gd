@@ -6,6 +6,9 @@ extends ScrollContainer
 
 const Highlighter := preload("gdscript_highlighter.gd")
 
+## Emitted when what the transcript shows has changed (for saving it).
+signal transcript_changed
+
 const CLAUDE_COLOR := Color("d97757")
 const STREAM_REFRESH_SEC := 0.06
 const SPIN_FRAME_SEC := 0.09
@@ -15,6 +18,8 @@ const IMAGE_MAX_HEIGHT := 260.0  # display height cap, before editor scale
 const IMAGE_MIN_HEIGHT := 72.0  # small images are enlarged toward this
 const IMAGE_MAX_SIZE := 1024  # larger images are scaled down to this
 const IMAGE_MAX_BYTES := 32 * 1024 * 1024
+const LOG_MAX_OPS := 400  # transcript entries kept for saving
+const LOG_IMAGE_SIZE := 512  # saved images are scaled down to this
 const KIND_ICONS := {
 	"read": "Load", "edit": "Edit", "delete": "Remove", "move": "MoveRight", "search": "Search",
 	"execute": "Terminal", "think": "Help", "fetch": "ExternalLink", "switch_mode": "Reload", "other": "Tools",
@@ -51,6 +56,13 @@ var _thinking: Control
 var _thinking_label: Label
 var _thinking_tween: Tween
 var _plan_box: VBoxContainer
+
+# The transcript as a list of replayable entries ("ops"), so it can be saved
+# and shown again after an editor restart.
+var _log: Array = []
+var _log_tools := {}  # toolCallId -> its op in _log
+var _log_plan := {}  # the op of the current plan box
+var _replaying := false
 
 
 func _ready() -> void:
@@ -123,6 +135,10 @@ func clear() -> void:
 	_thinking = null
 	_plan_box = null
 	_follow = true
+	_log.clear()
+	_log_tools.clear()
+	_log_plan = {}
+	transcript_changed.emit()
 
 
 func add_banner(title: String, body_bbcode: String) -> void:
@@ -155,6 +171,10 @@ func add_user(text: String, images: Array = []) -> void:
 		box.add_child(strip)
 	_add(box.get_meta("card"))
 	_follow = true
+	var saved: Array = []
+	for img: Image in images:
+		saved.append(_encode_image(img))
+	_record({"op": "user", "text": text, "images": saved})
 
 
 ## Append streamed text to Claude's current message.
@@ -183,6 +203,8 @@ func end_stream() -> void:
 	if _stream_text.strip_edges().is_empty() and is_instance_valid(_stream_box):
 		var card: Control = _stream_box.get_meta("card")
 		card.queue_free()
+	else:
+		_record({"op": "claude", "text": _stream_text})
 	_stream_box = null
 	_stream_text = ""
 	_stream_id = null
@@ -197,6 +219,14 @@ func tool_update(id: String, title: String, kind: String, status: String, detail
 		t = _make_tool_row(kind)
 		_tools[id] = t
 		_add(t.row)
+	if not _replaying:
+		if _log_tools.has(id):
+			var op: Dictionary = _log_tools[id]
+			op.merge({"title": title, "kind": kind, "status": status, "detail": detail}, true)
+			transcript_changed.emit()
+		else:
+			_log_tools[id] = {"op": "tool", "id": id, "title": title, "kind": kind, "status": status, "detail": detail}
+			_record(_log_tools[id])
 	var pretty := _pretty_tool_title(title)
 	(t.title as Label).text = pretty.text
 	(t.title as Label).tooltip_text = title
@@ -255,6 +285,13 @@ func set_thinking(on: bool, text: String = "Thinking…") -> void:
 
 ## Show (or update in place) Claude's plan as a checklist.
 func show_plan(entries: Array) -> void:
+	if not _replaying:
+		if _plan_box == null or not is_instance_valid(_plan_box) or _log_plan.is_empty():
+			_log_plan = {"op": "plan", "entries": entries.duplicate(true)}
+			_record(_log_plan)
+		else:
+			_log_plan.entries = entries.duplicate(true)
+			transcript_changed.emit()
 	if _plan_box == null or not is_instance_valid(_plan_box):
 		end_stream()
 		_plan_box = _card(_warning, "Plan", "FileList" if _t.has_icon("FileList", "EditorIcons") else "Edit", 0.05)
@@ -296,6 +333,7 @@ func show_plan(entries: Array) -> void:
 ## came from, if any; clicking the image then selects it in the FileSystem dock.
 func add_image(tex: Texture2D, caption: String, path: String = "") -> void:
 	end_stream()
+	_record({"op": "image", "data": _encode_image(tex.get_image()), "caption": caption, "path": path})
 	var panel := PanelContainer.new()
 	var sb := StyleBoxFlat.new()
 	sb.bg_color = _code_bg
@@ -393,8 +431,10 @@ static func _texture(img: Image) -> Texture2D:
 
 
 ## A one-line note. kind: info, warning, error.
-func add_note(bbcode: String, kind: String = "info") -> void:
+func add_note(bbcode: String, kind: String = "info", record := true) -> void:
 	end_stream()
+	if record:
+		_record({"op": "note", "bbcode": bbcode, "kind": kind})
 	var color := _font_color
 	var icon_name := "Info" if _t.has_icon("Info", "EditorIcons") else "Node"
 	match kind:
@@ -413,6 +453,89 @@ func add_note(bbcode: String, kind: String = "info") -> void:
 	var r := _rtl("[color=#%s]%s[/color]" % [color.to_html(), bbcode], true)
 	row.add_child(r)
 	_add(_margin(row, 6, 0))
+
+
+# --------------------------------------------------------------------------
+# Saving and restoring the transcript
+# --------------------------------------------------------------------------
+
+## The transcript as plain data (Arrays, Dictionaries, Strings) for saving,
+## including a message that is still streaming.
+func get_transcript() -> Array:
+	var out := _log.duplicate(true)
+	if _stream_box != null and not _stream_text.strip_edges().is_empty():
+		out.append({"op": "claude", "text": _stream_text})
+	return out
+
+
+## Show a saved transcript (from get_transcript) after what is already shown.
+func load_transcript(ops: Array) -> void:
+	_replaying = true
+	for op in ops:
+		if not op is Dictionary:
+			continue
+		match str(op.get("op", "")):
+			"user":
+				var images: Array = []
+				for data in op.get("images", []):
+					var img := _image_from_buffer(Marshalls.base64_to_raw(str(data)), "png")
+					if img:
+						images.append(img)
+				add_user(str(op.get("text", "")), images)
+			"claude":
+				stream_append(str(op.get("text", "")))
+				end_stream()
+			"tool":
+				# A tool that was still running when the editor closed didn't finish.
+				var status := str(op.get("status", ""))
+				var detail := str(op.get("detail", ""))
+				if not status in ["completed", "failed"]:
+					status = "failed"
+					detail = "Interrupted"
+				tool_update("restored:%d" % _tools.size(), str(op.get("title", "Tool")), str(op.get("kind", "other")), status, detail)
+			"plan":
+				var entries: Array = op.get("entries", []) if op.get("entries") is Array else []
+				for e in entries:
+					if e is Dictionary and e.get("status") == "in_progress":
+						e.status = "pending"
+				_plan_box = null
+				show_plan(entries)
+			"note":
+				add_note(str(op.get("bbcode", "")), str(op.get("kind", "info")), false)
+			"image":
+				var tex := texture_from_base64(str(op.get("data", "")), "png")
+				if tex:
+					add_image(tex, str(op.get("caption", "")), str(op.get("path", "")))
+	end_stream()
+	_plan_box = null
+	_replaying = false
+	_log = ops.duplicate(true)
+	_log_tools.clear()
+	_log_plan = {}
+	_follow = true
+
+
+func _record(op: Dictionary) -> void:
+	if _replaying:
+		return
+	_log.append(op)
+	if _log.size() > LOG_MAX_OPS:
+		_log = _log.slice(-LOG_MAX_OPS)
+	transcript_changed.emit()
+
+
+## PNG data, base64, of an image scaled down for saving.
+static func _encode_image(img: Image) -> String:
+	if img == null or img.is_empty():
+		return ""
+	img = img.duplicate()
+	if img.is_compressed():
+		img.decompress()
+	var longest := maxi(img.get_width(), img.get_height())
+	if longest > LOG_IMAGE_SIZE:
+		var k := float(LOG_IMAGE_SIZE) / longest
+		img.resize(maxi(1, int(img.get_width() * k)), maxi(1, int(img.get_height() * k)), Image.INTERPOLATE_LANCZOS)
+	return Marshalls.raw_to_base64(img.save_png_to_buffer())
 
 
 # --------------------------------------------------------------------------

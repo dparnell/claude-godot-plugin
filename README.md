@@ -44,7 +44,8 @@ The first message starts Claude Code in the background, in the project folder. C
 - **Permissions:** When Claude wants to do something that needs approval (such as running a command), the dock shows **Allow/Reject** buttons. The mode menu at the bottom changes how much Claude may do without asking, for example *Accept edits*, or *Plan*, where Claude plans without changing anything. The dock remembers the mode you choose for each project and switches new chats to it.
 - **Login:** If Claude Code isn't logged in, or its login has expired, the dock shows a login panel. Log in, then click **Retry**. See [Troubleshooting](#troubleshooting).
 - **Files:** Claude is told to write project files with the editor's `write_file` and `edit_file` tools, not shell commands, so scripts are reloaded and re-checked right away. If a shell command does change files, the dock rescans the project afterwards so the FileSystem dock stays current. The dock refuses writes outside the project folder.
-- **Stop** cancels the current turn. **New chat** starts a fresh conversation.
+- **History:** The conversation is kept when you close the editor. When you reopen the project, the dock shows it again. Your next message reopens the same Claude Code session, so Claude remembers it too. The history is saved in the project's `.godot/editor/claude_chat.json`, which isn't committed to version control. Images in it are saved at a reduced size.
+- **Stop** cancels the current turn. **New chat** (+) starts a fresh conversation and forgets the saved one.
 
 Editor Settings → Claude Assistant:
 

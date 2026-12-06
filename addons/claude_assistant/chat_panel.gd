@@ -31,6 +31,10 @@ const MAX_ATTACHMENTS := 8
 ## project metadata).
 const MODE_META_SECTION := "claude_assistant"
 const MODE_META_KEY := "permission_mode"
+## The conversation is saved here, in the project's .godot/editor folder, so it
+## survives editor restarts without ending up in version control.
+const HISTORY_FILE := "claude_chat.json"
+const HISTORY_SAVE_DELAY := 1.0
 ## Attached images are scaled down to this longest side before sending
 ## (larger images cost more and Claude scales them down anyway).
 const ATTACHMENT_MAX_SIZE := 1568
@@ -72,6 +76,8 @@ var _permission_id: Variant = null
 var _tool_calls := {}  # toolCallId -> {title, kind, status}
 var _stderr_tail: PackedStringArray = []
 var _rescan_at := -1.0  # time to rescan the project files, or -1
+var _save_at := -1.0  # time to save the conversation, or -1
+var _resume_session_id := ""  # a Claude Code session to reopen with the next message
 var _shown_images := {}  # image data hash or file path -> modified time, so each shows once
 var _turn_images := 0  # images shown this turn
 var _hidden_images := 0  # images over the per-turn limit
@@ -123,6 +129,8 @@ func _ready() -> void:
 	if efs:
 		efs.resources_reimported.connect(_on_resources_reimported)
 	get_window().files_dropped.connect(_on_os_files_dropped)
+	_load_history()
+	_view.transcript_changed.connect(_save_soon)
 
 
 ## Called every frame by the plugin.
@@ -139,6 +147,8 @@ func poll() -> void:
 			_spin_timer = 0.0
 			_spin_index = (_spin_index + 1) % 8
 			_status_icon.texture = _icon("Progress%d" % (_spin_index + 1))
+	if _save_at > 0 and Time.get_ticks_msec() / 1000.0 >= _save_at:
+		_save_history()
 	if _rescan_at > 0 and Time.get_ticks_msec() / 1000.0 >= _rescan_at:
 		_rescan_at = -1.0
 		var fs := EditorInterface.get_resource_filesystem()
@@ -147,6 +157,7 @@ func poll() -> void:
 
 
 func shutdown() -> void:
+	_save_history()
 	if _acp:
 		_acp.stop()
 
@@ -480,6 +491,7 @@ func _new_chat() -> void:
 	if _busy:
 		_on_stop()
 	_session_id = ""
+	_resume_session_id = ""
 	_clear_queue()
 	_tool_calls.clear()
 	_shown_images.clear()
@@ -554,6 +566,27 @@ func _new_session() -> void:
 		return
 	_creating_session = true
 	_set_status("Opening a session…")
+	var servers := _mcp_servers()
+	var reopen := _reopen_method()
+	if not reopen.is_empty():
+		_set_status("Reopening the conversation…")
+		var rid := _resume_session_id
+		_acp.request(reopen, {"sessionId": rid, "cwd": _project_dir(), "mcpServers": servers},
+				func(result: Variant, error: Variant) -> void: _on_session_reopened(rid, result, error))
+		return
+	if not _resume_session_id.is_empty():
+		_resume_session_id = ""
+		_note("This agent can't reopen earlier conversations, so Claude won't remember the one above.", "warning")
+	var params := {"cwd": _project_dir(), "mcpServers": servers}
+	# Give Claude the Godot guidance (use the editor's file tools, not shell redirection, ...)
+	# when the agent accepts extra system prompt text.
+	var session_caps = _agent_caps.get("sessionCapabilities")
+	if _send_system_prompt and session_caps is Dictionary and session_caps.get("systemPrompt") != null:
+		params["systemPrompt"] = {"mode": "append", "content": [{"type": "text", "text": Prompts.guidance()}]}
+	_acp.request("session/new", params, _on_session_created)
+
+
+func _mcp_servers() -> Array:
 	var servers: Array = []
 	var mcp_caps: Dictionary = _agent_caps.get("mcpCapabilities", {}) if _agent_caps.get("mcpCapabilities") is Dictionary else {}
 	if not mcp_url.is_empty():
@@ -563,13 +596,40 @@ func _new_session() -> void:
 			_note("This agent can't take the editor's MCP server over HTTP, so Claude won't have the Godot tools unless the project's .mcp.json lists it.", "warning")
 	else:
 		_note("The plugin's MCP server is off (Editor Settings → Claude Assistant), so Claude won't have the Godot editor tools.", "warning")
-	var params := {"cwd": _project_dir(), "mcpServers": servers}
-	# Give Claude the Godot guidance (use the editor's file tools, not shell redirection, ...)
-	# when the agent accepts extra system prompt text.
+	return servers
+
+
+## How the agent can reopen _resume_session_id: "session/load" (replays the
+## history, which is ignored here since the dock already shows it),
+## "session/resume", or "" when there's nothing to reopen or it can't.
+func _reopen_method() -> String:
+	if _resume_session_id.is_empty():
+		return ""
+	if _agent_caps.get("loadSession", false):
+		return "session/load"
 	var session_caps = _agent_caps.get("sessionCapabilities")
-	if _send_system_prompt and session_caps is Dictionary and session_caps.get("systemPrompt") != null:
-		params["systemPrompt"] = {"mode": "append", "content": [{"type": "text", "text": Prompts.guidance()}]}
-	_acp.request("session/new", params, _on_session_created)
+	if session_caps is Dictionary and session_caps.get("resume") != null:
+		return "session/resume"
+	return ""
+
+
+func _on_session_reopened(rid: String, result: Variant, error: Variant) -> void:
+	_creating_session = false
+	if error != null:
+		if error is Dictionary and int(error.get("code", 0)) == AUTH_REQUIRED:
+			_show_auth()  # keep _resume_session_id for the retry
+			return
+		_resume_session_id = ""
+		_note("Claude Code couldn't reopen the conversation above (%s), so this is a new one and Claude won't remember it." % _err_text(error), "warning")
+		_new_session()
+		return
+	_resume_session_id = ""
+	_auth_panel.visible = false
+	_session_id = rid
+	_update_modes(result.get("modes") if result is Dictionary else null)
+	_set_status("Ready")
+	_save_soon()
+	_restore_mode(_after_session_ready)
 
 
 func _on_session_created(result: Variant, error: Variant) -> void:
@@ -587,6 +647,7 @@ func _on_session_created(result: Variant, error: Variant) -> void:
 		return
 	_auth_panel.visible = false
 	_session_id = str(result.get("sessionId", ""))
+	_save_soon()
 	_update_modes(result.get("modes"))
 	_set_status("Ready")
 	_restore_mode(_after_session_ready)
@@ -600,6 +661,53 @@ func _after_session_ready() -> void:
 		_prompt(text, images)
 	else:
 		_set_busy(false)
+
+
+# --------------------------------------------------------------------------
+# Conversation history
+# --------------------------------------------------------------------------
+
+func _history_path() -> String:
+	return EditorInterface.get_editor_paths().get_project_settings_dir().path_join(HISTORY_FILE)
+
+
+func _save_soon() -> void:
+	_save_at = Time.get_ticks_msec() / 1000.0 + HISTORY_SAVE_DELAY
+
+
+## Save what the dock shows, and the Claude Code session to reopen.
+func _save_history() -> void:
+	_save_at = -1.0
+	if _view == null:
+		return
+	var transcript := _view.get_transcript()
+	var path := _history_path()
+	if transcript.is_empty():
+		if FileAccess.file_exists(path):
+			DirAccess.remove_absolute(path)
+		return
+	var session := _session_id if not _session_id.is_empty() else _resume_session_id
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		push_warning("Claude Assistant: couldn't save the chat history to %s" % path)
+		return
+	f.store_string(JSON.stringify({"version": 1, "session_id": session, "transcript": transcript}))
+
+
+func _load_history() -> void:
+	var path := _history_path()
+	if not FileAccess.file_exists(path):
+		return
+	var data = JSON.parse_string(FileAccess.get_file_as_string(path))
+	if not data is Dictionary or not data.get("transcript") is Array or (data.transcript as Array).is_empty():
+		return
+	_view.load_transcript(data.transcript)
+	_resume_session_id = str(data.get("session_id", ""))
+	var text := "Your earlier conversation."
+	if not _resume_session_id.is_empty():
+		text += " Claude Code reopens it with your next message, so Claude remembers it."
+	text += " [b]New chat[/b] (+) starts afresh."
+	_view.add_note(text, "info", false)
 
 
 func _clear_queue() -> void:
@@ -690,6 +798,8 @@ func _on_agent_exited(reason: String) -> void:
 	_initialized = false
 	_initializing = false
 	_creating_session = false
+	if not _session_id.is_empty():
+		_resume_session_id = _session_id
 	_session_id = ""
 	_mode_btn.visible = false
 	_hide_permission()
@@ -1126,6 +1236,8 @@ func _on_auth_retry() -> void:
 	_initialized = false
 	_initializing = false
 	_creating_session = false
+	if not _session_id.is_empty():
+		_resume_session_id = _session_id
 	_session_id = ""
 	_auth_failed = ""
 	_mode_btn.visible = false
