@@ -7,13 +7,29 @@ extends VBoxContainer
 
 const AcpClient := preload("acp_client.gd")
 const JsonUtil := preload("json_util.gd")
+const ChatView := preload("chat_view.gd")
+const Prompts := preload("prompts.gd")
 
 const S_AGENT_COMMAND := "claude_assistant/agent_command"
 const DEFAULT_AGENT_COMMAND := "npx -y @agentclientprotocol/claude-agent-acp"
 const PROTOCOL_VERSION := 1
 const AUTH_REQUIRED := -32000
+const INVALID_PARAMS := -32602
 ## Text Claude Code produces when its saved login is missing or no longer works.
 const AUTH_FAILURE_PATTERN := "(?i)(failed to authenticate|oauth (session|token)[^\\n]*(expired|invalid|revoked)|please run /login|not logged in|authentication_error|invalid api key|401 unauthorized)"
+## Tool kinds that may change files behind the editor's back (shell commands, edits).
+const FILE_CHANGING_KINDS := ["execute", "edit", "delete", "move"]
+
+const SHIMMER_SHADER := """
+shader_type canvas_item;
+uniform vec4 tint : source_color = vec4(0.85, 0.47, 0.34, 1.0);
+uniform float phase = 0.0;
+void fragment() {
+	float x = fract(UV.x * 0.7 - phase);
+	float band = smoothstep(0.0, 0.3, x) * (1.0 - smoothstep(0.3, 0.6, x));
+	COLOR = vec4(tint.rgb, tint.a * (0.15 + 0.85 * band));
+}
+"""
 
 var tools  # tools.gd
 var plugin: EditorPlugin
@@ -26,6 +42,7 @@ var _agent_caps: Dictionary = {}
 var _auth_methods: Array = []
 var _session_id := ""
 var _creating_session := false
+var _send_system_prompt := true
 var _queued_prompt := ""
 var _last_prompt := ""
 var _auth_failed := ""  # the login error seen during the current turn, if any
@@ -33,19 +50,22 @@ var _auth_re := RegEx.create_from_string(AUTH_FAILURE_PATTERN)
 var _busy := false
 var _modes: Array = []
 var _permission_id: Variant = null
-var _live_text := ""
-var _live_message_id: Variant = null
-var _tool_calls := {}  # toolCallId -> {title, status, reported}
+var _tool_calls := {}  # toolCallId -> {title, kind, status}
 var _stderr_tail: PackedStringArray = []
+var _rescan_at := -1.0  # time to rescan the project files, or -1
 
-var _scroll: ScrollContainer
-var _history: RichTextLabel
-var _live: RichTextLabel
+var _view: ChatView
 var _status: Label
+var _status_icon: TextureRect
+var _shimmer: ColorRect
+var _shimmer_phase := 0.0
+var _spin_index := 0
+var _spin_timer := 0.0
 var _mode_btn: OptionButton
 var _perm_panel: PanelContainer
 var _perm_label: RichTextLabel
 var _perm_buttons: HFlowContainer
+var _perm_tween: Tween
 var _auth_panel: PanelContainer
 var _auth_label: RichTextLabel
 var _auth_buttons: HFlowContainer
@@ -53,6 +73,8 @@ var _input: TextEdit
 var _send_btn: Button
 var _stop_btn: Button
 var _mcp_label: Label
+var _t: Theme
+var _scale := 1.0
 
 
 func setup(p_plugin: EditorPlugin, p_tools) -> void:
@@ -64,6 +86,8 @@ func _ready() -> void:
 	name = "Claude"
 	custom_minimum_size = Vector2(260, 200)
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
+	_t = EditorInterface.get_editor_theme()
+	_scale = EditorInterface.get_editor_scale()
 	_acp = AcpClient.new()
 	_acp.notified.connect(_on_notification)
 	_acp.requested.connect(_on_agent_request)
@@ -73,9 +97,25 @@ func _ready() -> void:
 	_welcome()
 
 
+## Called every frame by the plugin.
 func poll() -> void:
 	if _acp:
 		_acp.poll()
+	if _busy and _shimmer:
+		var dt := get_process_delta_time()
+		_shimmer_phase = fmod(_shimmer_phase + dt * 0.6, 1.0)
+		(_shimmer.material as ShaderMaterial).set_shader_parameter("phase", _shimmer_phase)
+		_shimmer.queue_redraw()  # keep animating while the editor is in low-processor mode
+		_spin_timer += dt
+		if _spin_timer >= 0.09:
+			_spin_timer = 0.0
+			_spin_index = (_spin_index + 1) % 8
+			_status_icon.texture = _icon("Progress%d" % (_spin_index + 1))
+	if _rescan_at > 0 and Time.get_ticks_msec() / 1000.0 >= _rescan_at:
+		_rescan_at = -1.0
+		var fs := EditorInterface.get_resource_filesystem()
+		if not fs.is_scanning():
+			fs.scan()
 
 
 func shutdown() -> void:
@@ -86,154 +126,179 @@ func shutdown() -> void:
 func set_mcp_status(text: String, url: String) -> void:
 	mcp_url = url
 	if _mcp_label:
-		_mcp_label.text = text
-		_mcp_label.tooltip_text = text
+		_mcp_label.text = "● MCP" if not url.is_empty() else "○ MCP"
+		_mcp_label.add_theme_color_override("font_color", _t.get_color("success_color" if not url.is_empty() else "warning_color", "Editor"))
+		_mcp_label.tooltip_text = text + ("\nClaude has the Godot editor tools." if not url.is_empty() else "\nClaude won't have the Godot editor tools.")
 
 
 # --------------------------------------------------------------------------
 # UI
 # --------------------------------------------------------------------------
 
+func _icon(icon_name: String) -> Texture2D:
+	return _t.get_icon(icon_name, "EditorIcons") if _t.has_icon(icon_name, "EditorIcons") else _t.get_icon("Node", "EditorIcons")
+
+
 func _build_ui() -> void:
+	add_theme_constant_override("separation", int(4 * _scale))
 	var bar := HBoxContainer.new()
 	add_child(bar)
+	_status_icon = TextureRect.new()
+	_status_icon.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	_status_icon.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
+	_status_icon.custom_minimum_size = Vector2(16, 16) * _scale
+	_status_icon.size_flags_vertical = Control.SIZE_SHRINK_CENTER
+	bar.add_child(_status_icon)
 	_status = Label.new()
-	_status.text = "Ready"
 	_status.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_status.clip_text = true
+	_status.text_overrun_behavior = TextServer.OVERRUN_TRIM_ELLIPSIS
 	bar.add_child(_status)
-	_mode_btn = OptionButton.new()
-	_mode_btn.visible = false
-	_mode_btn.tooltip_text = "Permission mode: how much Claude may do without asking"
-	_mode_btn.item_selected.connect(_on_mode_selected)
-	bar.add_child(_mode_btn)
 	var new_btn := Button.new()
-	new_btn.text = "New chat"
-	new_btn.tooltip_text = "Start a new conversation"
+	new_btn.icon = _icon("Add")
+	new_btn.flat = true
+	new_btn.tooltip_text = "New chat"
 	new_btn.pressed.connect(_new_chat)
 	bar.add_child(new_btn)
 
-	_scroll = ScrollContainer.new()
-	_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
-	add_child(_scroll)
-	var col := VBoxContainer.new()
-	col.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_scroll.add_child(col)
-	_history = _make_rtl()
-	col.add_child(_history)
-	_live = _make_rtl()
-	col.add_child(_live)
+	_shimmer = ColorRect.new()
+	_shimmer.custom_minimum_size = Vector2(0, 2 * _scale)
+	var sh := Shader.new()
+	sh.code = SHIMMER_SHADER
+	var mat := ShaderMaterial.new()
+	mat.shader = sh
+	mat.set_shader_parameter("tint", ChatView.CLAUDE_COLOR)
+	_shimmer.material = mat
+	_shimmer.modulate.a = 0.0
+	add_child(_shimmer)
 
-	_perm_panel = PanelContainer.new()
-	_perm_panel.visible = false
-	add_child(_perm_panel)
+	_view = ChatView.new()
+	add_child(_view)
+
+	_perm_panel = _framed_panel(_t.get_color("warning_color", "Editor"))
 	var pv := VBoxContainer.new()
 	_perm_panel.add_child(pv)
-	_perm_label = _make_rtl()
+	_perm_label = _rtl()
 	pv.add_child(_perm_label)
 	_perm_buttons = HFlowContainer.new()
 	pv.add_child(_perm_buttons)
+	add_child(_perm_panel)
 
-	_auth_panel = PanelContainer.new()
-	_auth_panel.visible = false
-	add_child(_auth_panel)
+	_auth_panel = _framed_panel(ChatView.CLAUDE_COLOR)
 	var av := VBoxContainer.new()
 	_auth_panel.add_child(av)
-	_auth_label = _make_rtl()
+	_auth_label = _rtl()
 	av.add_child(_auth_label)
 	_auth_buttons = HFlowContainer.new()
 	av.add_child(_auth_buttons)
+	add_child(_auth_panel)
 
 	_input = TextEdit.new()
 	_input.placeholder_text = "Ask Claude to build something…  (Ctrl+Enter to send)"
-	_input.custom_minimum_size = Vector2(0, 90)
+	_input.custom_minimum_size = Vector2(0, 80 * _scale)
 	_input.wrap_mode = TextEdit.LINE_WRAPPING_BOUNDARY
 	_input.gui_input.connect(_on_input_gui)
 	add_child(_input)
 
 	var row := HBoxContainer.new()
 	add_child(row)
+	_mode_btn = OptionButton.new()
+	_mode_btn.visible = false
+	_mode_btn.flat = true
+	_mode_btn.fit_to_longest_item = false
+	_mode_btn.clip_text = false
+	_mode_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_mode_btn.tooltip_text = "Permission mode: how much Claude may do without asking"
+	_mode_btn.item_selected.connect(_on_mode_selected)
+	row.add_child(_mode_btn)
 	_mcp_label = Label.new()
+	_mcp_label.text = "MCP"
+	_mcp_label.mouse_filter = Control.MOUSE_FILTER_PASS
 	_mcp_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_mcp_label.add_theme_font_size_override("font_size", 11)
-	_mcp_label.modulate = Color(1, 1, 1, 0.6)
-	_mcp_label.clip_text = true
+	_mcp_label.add_theme_font_size_override("font_size", int(_t.get_font_size("main_size", "EditorFonts") * 0.8))
 	row.add_child(_mcp_label)
 	_stop_btn = Button.new()
 	_stop_btn.text = "Stop"
+	_stop_btn.icon = _icon("Stop")
 	_stop_btn.disabled = true
 	_stop_btn.pressed.connect(_on_stop)
 	row.add_child(_stop_btn)
 	_send_btn = Button.new()
 	_send_btn.text = "Send"
+	_send_btn.icon = _icon("ArrowUp") if _t.has_icon("ArrowUp", "EditorIcons") else _icon("Play")
 	_send_btn.pressed.connect(_on_send)
+	var send_sb := StyleBoxFlat.new()
+	send_sb.bg_color = ChatView.CLAUDE_COLOR.darkened(0.15)
+	send_sb.set_corner_radius_all(int(4 * _scale))
+	send_sb.content_margin_left = 10 * _scale
+	send_sb.content_margin_right = 10 * _scale
+	var send_hover := send_sb.duplicate()
+	send_hover.bg_color = ChatView.CLAUDE_COLOR
+	var send_disabled := send_sb.duplicate()
+	send_disabled.bg_color = ChatView.CLAUDE_COLOR.darkened(0.6)
+	_send_btn.add_theme_stylebox_override("normal", send_sb)
+	_send_btn.add_theme_stylebox_override("hover", send_hover)
+	_send_btn.add_theme_stylebox_override("pressed", send_sb)
+	_send_btn.add_theme_stylebox_override("disabled", send_disabled)
+	_send_btn.add_theme_color_override("font_color", Color.WHITE)
+	_send_btn.add_theme_color_override("font_hover_color", Color.WHITE)
+	_send_btn.add_theme_color_override("icon_normal_color", Color.WHITE)
 	row.add_child(_send_btn)
+	_set_status("Ready")
 
 
-func _make_rtl() -> RichTextLabel:
+func _framed_panel(color: Color) -> PanelContainer:
+	var p := PanelContainer.new()
+	var sb := StyleBoxFlat.new()
+	sb.bg_color = _t.get_color("base_color", "Editor").lerp(color, 0.1)
+	sb.border_color = color
+	sb.set_border_width_all(int(max(1.0, 1.5 * _scale)))
+	sb.set_corner_radius_all(int(6 * _scale))
+	sb.set_content_margin_all(8 * _scale)
+	p.add_theme_stylebox_override("panel", sb)
+	p.visible = false
+	return p
+
+
+func _rtl() -> RichTextLabel:
 	var r := RichTextLabel.new()
 	r.bbcode_enabled = true
-	r.selection_enabled = true
-	r.context_menu_enabled = true
 	r.fit_content = true
-	r.focus_mode = Control.FOCUS_CLICK
+	r.selection_enabled = true
 	r.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	r.add_theme_stylebox_override("normal", StyleBoxEmpty.new())
+	r.add_theme_stylebox_override("focus", StyleBoxEmpty.new())
 	return r
 
 
 func _welcome() -> void:
-	_history.clear()
-	_live.clear()
-	_history.append_text("[b]Claude for Godot[/b]\n")
-	_history.append_text("[color=#aaaaaa]Describe what to build, e.g. [i]\"Make a 2D platformer player with a jump, and a level to test it in.\"[/i]\nThis runs Claude Code with your Claude login. Claude edits the open scene (Ctrl+Z undoes scene edits) and writes files in this project.[/color]\n\n")
-
-
-func _say(bbcode: String) -> void:
-	_history.append_text(bbcode)
-	_scroll_to_end()
-
-
-func _scroll_to_end() -> void:
-	if not is_inside_tree():
-		return
-	await get_tree().process_frame
-	if is_instance_valid(_scroll):
-		_scroll.scroll_vertical = int(_scroll.get_v_scroll_bar().max_value)
+	_view.clear()
+	_view.add_banner("Claude for Godot",
+		"[color=#aaaaaa]Describe what to build, e.g. [i]\"Make a 2D platformer player with a jump, and a level to test it in.\"[/i]\n" \
+		+ "This runs Claude Code with your Claude login. Scene edits can be undone with Ctrl+Z.[/color]")
 
 
 func _set_status(t: String) -> void:
 	_status.text = t
 	_status.tooltip_text = t
+	if not _busy:
+		_status_icon.texture = _icon("StatusSuccess") if t == "Ready" else (_icon("StatusError") if t == "Error" else _icon("Info") if _t.has_icon("Info", "EditorIcons") else _icon("Node"))
+		_status_icon.modulate = _t.get_color("success_color", "Editor") if t == "Ready" else Color(1, 1, 1, 0.7)
 
 
 func _set_busy(b: bool) -> void:
 	_busy = b
 	_send_btn.disabled = b
 	_stop_btn.disabled = not b
+	_status_icon.modulate = Color(1, 1, 1) if b else _status_icon.modulate
+	var tw := _shimmer.create_tween()
+	tw.tween_property(_shimmer, "modulate:a", 1.0 if b else 0.0, 0.25)
+	if not b:
+		_view.set_thinking(false)
 
 
 func _esc(s: String) -> String:
 	return s.replace("[", "[lb]")
-
-
-func _markdown(text: String) -> String:
-	var out := ""
-	var parts := text.split("```")
-	var bold := RegEx.create_from_string("\\*\\*(.+?)\\*\\*")
-	var code := RegEx.create_from_string("`([^`\\n]+)`")
-	for i in parts.size():
-		var part := parts[i]
-		if i % 2 == 1:
-			var nl := part.find("\n")
-			var body := part.substr(nl + 1) if nl >= 0 else part
-			out += "[bgcolor=#00000040][code]%s[/code][/bgcolor]\n" % _esc(body.strip_edges(false, true))
-		else:
-			var t := _esc(part)
-			t = bold.sub(t, "[b]$1[/b]", true)
-			t = code.sub(t, "[code]$1[/code]", true)
-			out += t
-	return out
 
 
 func _on_input_gui(event: InputEvent) -> void:
@@ -241,6 +306,10 @@ func _on_input_gui(event: InputEvent) -> void:
 			and (event.ctrl_pressed or event.meta_pressed):
 		_input.accept_event()
 		_on_send()
+
+
+func _note(bbcode: String, kind: String = "info") -> void:
+	_view.add_note(bbcode, kind)
 
 
 # --------------------------------------------------------------------------
@@ -252,9 +321,10 @@ func _on_send() -> void:
 	if text.is_empty() or _busy:
 		return
 	_input.text = ""
-	_say("[color=#7fb2ff][b]You[/b][/color]\n%s\n\n" % _esc(text))
+	_view.add_user(text)
 	_last_prompt = text
 	_set_busy(true)
+	_view.set_thinking(true, "Starting…" if _session_id.is_empty() else "Thinking…")
 	if _session_id.is_empty():
 		_queued_prompt = text
 		_ensure_session()
@@ -316,7 +386,7 @@ func _ensure_session() -> void:
 				"terminal": false,
 				"auth": {"terminal": true},
 			},
-			"clientInfo": {"name": "godot-claude-assistant", "title": "Godot Claude Assistant", "version": "2.0.0"},
+			"clientInfo": {"name": "godot-claude-assistant", "title": "Godot Claude Assistant", "version": "2.1.0"},
 		}, _on_initialized)
 		return
 	_new_session()
@@ -330,6 +400,7 @@ func _on_initialized(result: Variant, error: Variant) -> void:
 	_initialized = true
 	_agent_caps = result.get("agentCapabilities", {}) if result is Dictionary else {}
 	_auth_methods = result.get("authMethods", []) if result is Dictionary else []
+	_send_system_prompt = true
 	_new_session()
 
 
@@ -339,22 +410,33 @@ func _new_session() -> void:
 	_creating_session = true
 	_set_status("Opening a session…")
 	var servers: Array = []
-	var mcp_caps: Dictionary = _agent_caps.get("mcpCapabilities", {})
+	var mcp_caps: Dictionary = _agent_caps.get("mcpCapabilities", {}) if _agent_caps.get("mcpCapabilities") is Dictionary else {}
 	if not mcp_url.is_empty():
 		if mcp_caps.get("http", false):
 			servers.append({"type": "http", "name": "godot", "url": mcp_url, "headers": []})
 		else:
-			_say("[color=#e0a040]This agent can't take the editor's MCP server over HTTP, so Claude won't have the Godot tools unless the project's .mcp.json lists it.[/color]\n\n")
+			_note("This agent can't take the editor's MCP server over HTTP, so Claude won't have the Godot tools unless the project's .mcp.json lists it.", "warning")
 	else:
-		_say("[color=#e0a040]The plugin's MCP server is off (Editor Settings → Claude Assistant), so Claude won't have the Godot editor tools.[/color]\n\n")
-	_acp.request("session/new", {"cwd": _project_dir(), "mcpServers": servers}, _on_session_created)
+		_note("The plugin's MCP server is off (Editor Settings → Claude Assistant), so Claude won't have the Godot editor tools.", "warning")
+	var params := {"cwd": _project_dir(), "mcpServers": servers}
+	# Give Claude the Godot guidance (use the editor's file tools, not shell redirection, ...)
+	# when the agent accepts extra system prompt text.
+	var session_caps = _agent_caps.get("sessionCapabilities")
+	if _send_system_prompt and session_caps is Dictionary and session_caps.get("systemPrompt") != null:
+		params["systemPrompt"] = {"mode": "append", "content": [{"type": "text", "text": Prompts.guidance()}]}
+	_acp.request("session/new", params, _on_session_created)
 
 
 func _on_session_created(result: Variant, error: Variant) -> void:
 	_creating_session = false
 	if error != null:
-		if int(error.get("code", 0)) == AUTH_REQUIRED:
+		var code := int(error.get("code", 0)) if error is Dictionary else 0
+		if code == AUTH_REQUIRED:
 			_show_auth()
+			return
+		if code == INVALID_PARAMS and _send_system_prompt:
+			_send_system_prompt = false  # retry without the optional system prompt
+			_new_session()
 			return
 		_fail("Could not open a session: %s" % _err_text(error))
 		return
@@ -374,13 +456,15 @@ func _prompt(text: String) -> void:
 	_auth_failed = ""
 	_set_busy(true)
 	_set_status("Claude is working…")
+	_view.set_thinking(true, "Thinking…")
 	_acp.request("session/prompt", {"sessionId": _session_id, "prompt": [{"type": "text", "text": text}]}, _on_prompt_done)
 
 
 func _on_prompt_done(result: Variant, error: Variant) -> void:
-	_flush_live()
+	_view.end_stream()
 	_hide_permission()
 	_set_busy(false)
+	_schedule_rescan()
 	if error != null:
 		var msg := str(error.get("message", "")) if error is Dictionary else str(error)
 		if _auth_re.search(msg):
@@ -394,20 +478,21 @@ func _on_prompt_done(result: Variant, error: Variant) -> void:
 	var reason := str(result.get("stopReason", "end_turn")) if result is Dictionary else "end_turn"
 	match reason:
 		"cancelled":
-			_say("[color=#aaaaaa](Stopped.)[/color]\n\n")
+			_note("Stopped.")
 		"refusal":
-			_say("[color=#e06060]Claude declined this request.[/color]\n\n")
+			_note("Claude declined this request.", "error")
 		"max_tokens", "max_turn_requests":
-			_say("[color=#e0a040](Claude hit a limit. Say \"continue\" to keep going.)[/color]\n\n")
+			_note("Claude hit a limit. Say \"continue\" to keep going.", "warning")
 	_set_status("Ready")
 
 
 func _fail(bbcode: String) -> void:
-	_flush_live()
-	_say("[color=#e06060]%s[/color]\n" % bbcode)
+	_view.end_stream()
+	var text := bbcode
 	if not _stderr_tail.is_empty():
-		_say("[color=#888888][font_size=11]Agent output:\n%s[/font_size][/color]\n" % _esc("\n".join(_stderr_tail.slice(-12))))
-	_say("\n")
+		text += "\n[font_size=%d][color=#888888]Agent output:\n%s[/color][/font_size]" % [
+			int(_t.get_font_size("main_size", "EditorFonts") * 0.85), _esc("\n".join(_stderr_tail.slice(-12)))]
+	_note(text, "error")
 	_queued_prompt = ""
 	_set_busy(false)
 	_set_status("Error")
@@ -449,6 +534,12 @@ func _on_stderr(line: String) -> void:
 		_stderr_tail = _stderr_tail.slice(-50)
 
 
+## Rescan the project shortly, so files Claude changed with shell commands show
+## up in the FileSystem dock and changed scripts are reloaded.
+func _schedule_rescan() -> void:
+	_rescan_at = Time.get_ticks_msec() / 1000.0 + 0.4
+
+
 # --------------------------------------------------------------------------
 # Session updates
 # --------------------------------------------------------------------------
@@ -459,70 +550,57 @@ func _on_notification(method: String, params: Dictionary) -> void:
 	var u: Dictionary = params.get("update", {})
 	match str(u.get("sessionUpdate", "")):
 		"agent_message_chunk":
-			var mid = u.get("messageId")
-			if mid != null and _live_message_id != null and mid != _live_message_id:
-				_flush_live()
-			_live_message_id = mid
-			var c: Dictionary = u.get("content", {})
+			var c: Dictionary = u.get("content", {}) if u.get("content") is Dictionary else {}
 			if c.get("type") == "text":
-				_live_text += str(c.get("text", ""))
-				_check_auth(_live_text)
-				_live.clear()
-				_live.append_text("[color=#d08770][b]Claude[/b][/color]\n" + _markdown(_live_text))
-				_scroll_to_end()
+				_view.stream_append(str(c.get("text", "")), u.get("messageId"))
+				_check_auth(_view.streamed_text())
+				_set_status("Claude is writing…")
 		"agent_thought_chunk":
 			_set_status("Claude is thinking…")
-		"tool_call":
-			_flush_live()
-			_update_tool(u)
-		"tool_call_update":
+			if not _has_running_tool():
+				_view.set_thinking(true, "Thinking…")
+		"tool_call", "tool_call_update":
 			_update_tool(u)
 		"plan":
-			_flush_live()
-			var lines: PackedStringArray = []
-			for e in u.get("entries", []):
-				var mark := "✓" if e.get("status") == "completed" else ("▸" if e.get("status") == "in_progress" else "○")
-				lines.append("  %s %s" % [mark, _esc(str(e.get("content", "")))])
-			_say("[color=#aaaaaa][font_size=12]Plan:\n%s[/font_size][/color]\n\n" % "\n".join(lines))
+			_view.show_plan(u.get("entries", []) if u.get("entries") is Array else [])
 		"current_mode_update":
 			_select_mode(str(u.get("currentModeId", "")))
 		"usage_update":
 			if u.get("used") != null and u.get("size") != null and float(u.size) > 0:
-				_status.tooltip_text = "Context: %d%% used" % int(100.0 * float(u.used) / float(u.size))
+				_status.tooltip_text = "%s\nContext: %d%% used" % [_status.text, int(100.0 * float(u.used) / float(u.size))]
 
 
-func _flush_live() -> void:
-	if not _live_text.strip_edges().is_empty():
-		_history.append_text("[color=#d08770][b]Claude[/b][/color]\n" + _markdown(_live_text) + "\n\n")
-	_live_text = ""
-	_live_message_id = null
-	_live.clear()
+func _has_running_tool() -> bool:
+	for id in _tool_calls:
+		if _tool_calls[id].status in ["pending", "in_progress"]:
+			return true
+	return false
 
 
 func _update_tool(u: Dictionary) -> void:
 	var id := str(u.get("toolCallId", ""))
-	var tc: Dictionary = _tool_calls.get(id, {"title": "tool", "status": "pending", "reported": false})
+	var tc: Dictionary = _tool_calls.get(id, {"title": "Tool", "kind": "other", "status": "pending"})
 	if u.get("title") != null:
 		tc.title = str(u.title)
+	if u.get("kind") != null:
+		tc.kind = str(u.kind)
 	if u.get("status") != null:
 		tc.status = str(u.status)
 	_tool_calls[id] = tc
+	var detail := ""
+	if tc.status == "failed":
+		detail = _tool_text(u.get("content", []))
+		_check_auth(detail)
+	_view.tool_update(id, tc.title, tc.kind, tc.status, detail.left(300))
 	match tc.status:
 		"pending", "in_progress":
-			_set_status("▸ " + tc.title)
+			_set_status(tc.title)
 		"completed", "failed":
-			if tc.reported:
-				return
-			tc.reported = true
-			var ok: bool = tc.status == "completed"
-			var line := "[color=%s][font_size=12]%s %s[/font_size][/color]\n" % ["#88aa88" if ok else "#e06060", "✓" if ok else "✗", _esc(tc.title)]
-			if not ok:
-				var detail := _tool_text(u.get("content", []))
-				_check_auth(detail)
-				if not detail.is_empty():
-					line += "[color=#aa7777][font_size=11]  %s[/font_size][/color]\n" % _esc(detail.left(300))
-			_say(line)
-			_set_status("Claude is working…")
+			if tc.kind in FILE_CHANGING_KINDS:
+				_schedule_rescan()
+			if _busy and not _has_running_tool():
+				_view.set_thinking(true, "Thinking…")
+				_set_status("Claude is working…")
 
 
 func _tool_text(content: Variant) -> String:
@@ -532,7 +610,7 @@ func _tool_text(content: Variant) -> String:
 		if item is Dictionary and item.get("type") == "content" and item.get("content") is Dictionary:
 			var c: Dictionary = item.content
 			if c.get("type") == "text":
-				return str(c.get("text", "")).split("\n")[0]
+				return str(c.get("text", "")).strip_edges().split("\n")[0]
 	return ""
 
 
@@ -551,6 +629,7 @@ func _update_modes(modes: Variant) -> void:
 		_mode_btn.add_item(str(m.get("name", m.get("id"))))
 		_mode_btn.set_item_tooltip(_mode_btn.item_count - 1, str(m.get("description", "")))
 	_mode_btn.visible = _modes.size() > 1
+	_mcp_label.size_flags_horizontal = Control.SIZE_SHRINK_BEGIN if _mode_btn.visible else Control.SIZE_EXPAND_FILL
 	_select_mode(str(modes.get("currentModeId", "")))
 
 
@@ -569,7 +648,7 @@ func _on_mode_selected(index: int) -> void:
 
 func _on_mode_set(_result: Variant, error: Variant) -> void:
 	if error != null:
-		_say("[color=#e06060]Could not change mode: %s[/color]\n\n" % _err_text(error))
+		_note("Could not change mode: %s" % _err_text(error), "error")
 
 
 # --------------------------------------------------------------------------
@@ -591,15 +670,17 @@ func _on_agent_request(id: Variant, method: String, params: Dictionary) -> void:
 func _show_permission(id: Variant, params: Dictionary) -> void:
 	if _permission_id != null:
 		_acp.respond(_permission_id, {"outcome": {"outcome": "cancelled"}})
-	_flush_live()
+	_view.end_stream()
+	_view.set_thinking(false)
 	_permission_id = id
-	var tc: Dictionary = params.get("toolCall", {})
+	var tc: Dictionary = params.get("toolCall", {}) if params.get("toolCall") is Dictionary else {}
 	var known: Dictionary = _tool_calls.get(str(tc.get("toolCallId", "")), {})
 	var title := str(tc.get("title")) if tc.get("title") != null else str(known.get("title", "Claude wants to use a tool"))
-	var text := "[b]Allow?[/b] %s" % _esc(title)
+	var warn := _t.get_color("warning_color", "Editor").to_html(false)
+	var text := "[color=#%s][b]Allow this?[/b][/color]\n%s" % [warn, _esc(title)]
 	var raw = tc.get("rawInput")
 	if raw is Dictionary and raw.has("command"):
-		text += "\n[code]%s[/code]" % _esc(str(raw.command).left(400))
+		text += "\n[bgcolor=#00000055][code]%s[/code][/bgcolor]" % _esc(str(raw.command).left(400))
 	var content = tc.get("content")
 	if content is Array:
 		for item in content:
@@ -612,11 +693,22 @@ func _show_permission(id: Variant, params: Dictionary) -> void:
 	for opt in params.get("options", []):
 		var b := Button.new()
 		b.text = str(opt.get("name", opt.get("optionId")))
-		if str(opt.get("kind", "")).begins_with("reject"):
-			b.modulate = Color(1, 0.75, 0.75)
+		var kind := str(opt.get("kind", ""))
+		if kind.begins_with("reject"):
+			b.icon = _icon("Close") if _t.has_icon("Close", "EditorIcons") else null
+			b.modulate = Color(1, 0.78, 0.78)
+		else:
+			b.icon = _icon("StatusSuccess")
 		b.pressed.connect(_on_permission_chosen.bind(str(opt.get("optionId")), b.text, title))
 		_perm_buttons.add_child(b)
 	_perm_panel.visible = true
+	_perm_panel.modulate.a = 0.0
+	if _perm_tween:
+		_perm_tween.kill()
+	_perm_tween = _perm_panel.create_tween()
+	_perm_tween.tween_property(_perm_panel, "modulate:a", 1.0, 0.2)
+	_perm_tween.tween_property(_perm_panel, "self_modulate", Color(1.25, 1.2, 1.1), 0.5).set_trans(Tween.TRANS_SINE)
+	_perm_tween.tween_property(_perm_panel, "self_modulate", Color(1, 1, 1), 0.5).set_trans(Tween.TRANS_SINE)
 	_set_status("Waiting for your approval")
 
 
@@ -624,13 +716,16 @@ func _on_permission_chosen(option_id: String, label: String, title: String) -> v
 	if _permission_id == null:
 		return
 	_acp.respond(_permission_id, {"outcome": {"outcome": "selected", "optionId": option_id}})
-	_say("[color=#aaaaaa][font_size=12]%s: %s[/font_size][/color]\n" % [_esc(label), _esc(title)])
+	_note("%s: %s" % [_esc(label), _esc(title)])
 	_hide_permission()
 	_set_status("Claude is working…")
 
 
 func _hide_permission() -> void:
 	_permission_id = null
+	if _perm_tween:
+		_perm_tween.kill()
+		_perm_tween = null
 	if _perm_panel:
 		_perm_panel.visible = false
 
@@ -695,13 +790,13 @@ func _check_auth(text: String) -> void:
 
 
 func _show_auth(reason: String = "") -> void:
-	_flush_live()
+	_view.end_stream()
 	_set_busy(false)
 	_set_status("Log in to continue")
 	_auth_label.clear()
 	var text := "[b]Claude Code needs you to log in again.[/b]\n"
 	if not reason.is_empty():
-		text += "[color=#e0a040]%s[/color]\n" % _esc(reason.left(300))
+		text += "[color=#%s]%s[/color]\n" % [_t.get_color("warning_color", "Editor").to_html(false), _esc(reason.left(300))]
 	text += "Log in with your Claude account (or run [code]claude /login[/code] in a terminal), then press [b]Retry[/b]. Retry restarts Claude Code so it picks up the new login"
 	text += ", and sends your last message again." if not _last_prompt.is_empty() else "."
 	_auth_label.append_text(text)
@@ -712,11 +807,13 @@ func _show_auth(reason: String = "") -> void:
 			continue
 		var b := Button.new()
 		b.text = str(m.get("name", m.get("id")))
+		b.icon = _icon("ExternalLink")
 		b.tooltip_text = str(m.get("description", ""))
 		b.pressed.connect(_on_auth_method.bind(m))
 		_auth_buttons.add_child(b)
 	var retry := Button.new()
 	retry.text = "Retry"
+	retry.icon = _icon("Reload")
 	retry.pressed.connect(_on_auth_retry)
 	_auth_buttons.add_child(retry)
 	_auth_panel.visible = true
@@ -734,8 +831,9 @@ func _on_auth_retry() -> void:
 	_mode_btn.visible = false
 	if _queued_prompt.is_empty():
 		_queued_prompt = _last_prompt
-	_say("[color=#aaaaaa]Restarting Claude Code…[/color]\n\n")
+	_note("Restarting Claude Code…")
 	_set_busy(true)
+	_view.set_thinking(true, "Starting…")
 	_ensure_session()
 
 
@@ -747,16 +845,16 @@ func _on_auth_method(m: Dictionary) -> void:
 		var cmd := _agent_command() + " " + " ".join(args)
 		if OS.get_name() == "Windows":
 			OS.create_process("cmd.exe", ["/d", "/c", cmd + " & pause"], true)
-			_say("[color=#aaaaaa]Opened a login window. Finish logging in there, then press Retry.[/color]\n\n")
+			_note("Opened a login window. Finish logging in there, then press Retry.")
 		else:
 			DisplayServer.clipboard_set(cmd)
-			_say("[color=#aaaaaa]Run this in a terminal (copied to the clipboard), then press Retry:\n[code]%s[/code][/color]\n\n" % _esc(cmd))
+			_note("Run this in a terminal (copied to the clipboard), then press Retry:\n[code]%s[/code]" % _esc(cmd))
 	else:
 		_acp.request("authenticate", {"methodId": str(m.get("id"))}, _on_authenticated)
 
 
 func _on_authenticated(_result: Variant, error: Variant) -> void:
 	if error != null:
-		_say("[color=#e06060]Login failed: %s[/color]\n\n" % _err_text(error))
+		_note("Login failed: %s" % _err_text(error), "error")
 	else:
 		_on_auth_retry()

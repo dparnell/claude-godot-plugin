@@ -37,9 +37,11 @@ Type what you want in the dock and press **Ctrl+Enter**. For example:
 
 The first message starts Claude Code in the background, in the project folder. Claude's replies stream into the dock, with a line for each tool it uses.
 
-- **Permissions:** When Claude wants to do something that needs approval (such as running a command), the dock shows **Allow/Reject** buttons. The mode menu at the top changes how much Claude may do without asking, for example *Accept edits*, or *Plan*, where Claude plans without changing anything.
+- **What you see:** A spinner and a moving bar at the top show when Claude is working. Each tool call gets a row with its status (running, done or failed). Claude's task plan appears as a checklist. Code blocks are syntax-highlighted, GDScript in your editor theme's colors, and have a **Copy** button.
+
+- **Permissions:** When Claude wants to do something that needs approval (such as running a command), the dock shows **Allow/Reject** buttons. The mode menu at the bottom changes how much Claude may do without asking, for example *Accept edits*, or *Plan*, where Claude plans without changing anything.
 - **Login:** If Claude Code isn't logged in, or its login has expired, the dock shows a login panel. Log in, then click **Retry**. See [Troubleshooting](#troubleshooting).
-- **Files:** Claude writes project files through the editor, so scripts are reloaded and re-checked right away. The dock refuses writes outside the project folder.
+- **Files:** Claude is told to write project files with the editor's `write_file` and `edit_file` tools, not shell commands, so scripts are reloaded and re-checked right away. If a shell command does change files, the dock rescans the project afterwards so the FileSystem dock stays current. The dock refuses writes outside the project folder.
 - **Stop** cancels the current turn. **New chat** starts a fresh conversation.
 
 Editor Settings → Claude Assistant:
@@ -128,7 +130,7 @@ The dock shows the agent's own error output under the message. Common causes:
 
 ### Claude doesn't have the Godot tools
 
-The status line at the bottom of the dock should show `MCP: http://127.0.0.1:6550/mcp`. If it says the port is unavailable, another program is using port 6550. Change **Mcp Server Port** in Editor Settings → Claude Assistant, then click **New chat**.
+The **MCP** indicator at the bottom of the dock should be green; hover over it to see the server address. If it's amber, the server isn't running. If its tooltip says the port is unavailable, another program is using port 6550. Change **Mcp Server Port** in Editor Settings → Claude Assistant, then click **New chat**.
 
 ## Files
 
@@ -137,6 +139,8 @@ addons/claude_assistant/
   plugin.cfg, plugin.gd   EditorPlugin: settings, dock, MCP server lifecycle
   tools.gd                The editor toolset (shared by both front ends)
   chat_panel.gd           The Claude dock (ACP client UI: chat, permissions, modes, login)
+  chat_view.gd            The chat transcript: message cards, tool rows, plan, markdown
+  gdscript_highlighter.gd GDScript syntax highlighting using the editor theme's colors
   acp_client.gd           Runs the ACP agent process and speaks JSON-RPC over its stdio
   mcp_server.gd           MCP server (Streamable HTTP, JSON responses) over TCPServer
   prompts.gd              Guidance given to Claude in both modes
